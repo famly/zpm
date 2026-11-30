@@ -14,6 +14,7 @@ describe(`Features`, () => {
           env: {
             YARN_CPU_OVERRIDE: `x64`,
             YARN_OS_OVERRIDE: `linux`,
+            YARN_LIBC_OVERRIDE: `glibc`,
           },
         });
 
@@ -33,6 +34,7 @@ describe(`Features`, () => {
           env: {
             YARN_CPU_OVERRIDE: `x64`,
             YARN_OS_OVERRIDE: `linux`,
+            YARN_LIBC_OVERRIDE: `glibc`,
           },
         });
 
@@ -55,6 +57,7 @@ describe(`Features`, () => {
           env: {
             YARN_CPU_OVERRIDE: `x64`,
             YARN_OS_OVERRIDE: `linux`,
+            YARN_LIBC_OVERRIDE: `glibc`,
           },
         });
 
@@ -62,6 +65,199 @@ describe(`Features`, () => {
         expect(stdout.trim()).toMatch(/^node-v22.0.0-linux-x64$/);
       }),
     );
+
+    test(
+      `it should run the constraints with the managed Node.js version`,
+      makeTemporaryEnv({
+        dependencies: {
+          [`@yarnpkg/node`]: `builtin:^22.0.0`,
+        },
+      }, async ({path, run, source}) => {
+        await run(`install`, {
+          env: {
+            YARN_CPU_OVERRIDE: `x64`,
+            YARN_OS_OVERRIDE: `linux`,
+            YARN_LIBC_OVERRIDE: `glibc`,
+          },
+        });
+
+        await xfs.writeFilePromise(ppath.join(path, `yarn.config.cjs`), `
+          exports.constraints = () => {};
+        `);
+
+        // The Node.js builds served by the test registry only print their
+        // name, so the command can't complete; what matters is which binary
+        // it attempted to run the constraints with.
+        await expect(run(`constraints`)).rejects.toMatchObject({
+          stdout: expect.stringContaining(`node-v22.0.0-linux-x64`),
+        });
+      }),
+    );
+
+    describe(`musl systems`, () => {
+      const muslSystem = {
+        YARN_CPU_OVERRIDE: `x64`,
+        YARN_OS_OVERRIDE: `linux`,
+        YARN_LIBC_OVERRIDE: `musl`,
+      };
+
+      const glibcSystem = {
+        ...muslSystem,
+        YARN_LIBC_OVERRIDE: `glibc`,
+      };
+
+      test(
+        `it should install the musl build on musl systems`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:^21.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env: muslSystem});
+
+          const {stdout} = await run(`node`, `--version`, {env: muslSystem});
+          expect(stdout.trim()).toEqual(`node-v21.0.0-linux-x64-musl`);
+
+          const allCachedFiles = await xfs.readdirPromise(ppath.join(path, `.yarn/cache`));
+          const nodeFiles = allCachedFiles.sort().filter(file => file.startsWith(`@yarnpkg-node-`));
+
+          expect(nodeFiles).toEqual([
+            expect.stringMatching(/@yarnpkg-node-linux-x64-musl-builtin-21\.0\.0-/),
+          ]);
+        }),
+      );
+
+      test(
+        `it should install the official build on glibc systems`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:^21.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env: glibcSystem});
+
+          const {stdout} = await run(`node`, `--version`, {env: glibcSystem});
+          expect(stdout.trim()).toEqual(`node-v21.0.0-linux-x64`);
+        }),
+      );
+
+      test(
+        `it should only pick releases that have been built for musl when resolving on a musl system`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:>=20.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env: muslSystem});
+
+          // 22.0.0 exists, but hasn't been built for musl systems yet
+          const {stdout} = await run(`node`, `--version`, {env: muslSystem});
+          expect(stdout.trim()).toEqual(`node-v21.0.0-linux-x64-musl`);
+        }),
+      );
+
+      test(
+        `it should pick the latest release when resolving on a glibc system`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:>=20.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env: glibcSystem});
+
+          const {stdout} = await run(`node`, `--version`, {env: glibcSystem});
+          expect(stdout.trim()).toEqual(`node-v22.0.0-linux-x64`);
+        }),
+      );
+
+      test(
+        `it should produce the same lockfile on glibc and musl systems`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:^21.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env: muslSystem});
+
+          const lockfilePath = ppath.join(path, Filename.lockfile);
+          const lockfileMusl = await xfs.readFilePromise(lockfilePath, `utf8`);
+
+          expect(lockfileMusl).toContain(`@yarnpkg/node-linux-x64@builtin:21.0.0`);
+          expect(lockfileMusl).toContain(`@yarnpkg/node-linux-x64-musl@builtin:21.0.0`);
+          expect(lockfileMusl).toContain(`@yarnpkg/node-linux-arm64-musl@builtin:21.0.0`);
+
+          await xfs.removePromise(lockfilePath);
+          await run(`install`, {env: glibcSystem});
+
+          const lockfileGlibc = await xfs.readFilePromise(lockfilePath, `utf8`);
+
+          expect(lockfileGlibc).toEqual(lockfileMusl);
+        }),
+      );
+
+      test(
+        `it should let a musl system install a release locked on a glibc one`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:^21.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env: glibcSystem});
+
+          const lockfilePath = ppath.join(path, Filename.lockfile);
+          const lockfile = await xfs.readFilePromise(lockfilePath, `utf8`);
+
+          await run(`install`, {env: muslSystem});
+
+          const {stdout} = await run(`node`, `--version`, {env: muslSystem});
+          expect(stdout.trim()).toEqual(`node-v21.0.0-linux-x64-musl`);
+
+          await expect(xfs.readFilePromise(lockfilePath, `utf8`)).resolves.toEqual(lockfile);
+        }),
+      );
+
+      test(
+        `it should explain why a release locked on a glibc system can't be installed when it hasn't been built for musl`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:^22.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env: glibcSystem});
+
+          await expect(run(`install`, {env: muslSystem})).rejects.toMatchObject({
+            stdout: expect.stringContaining(`Node.js 22.0.0 isn't available for linux-x64-musl`),
+          });
+        }),
+      );
+
+      test(
+        `it should fetch the builds of both libc when supportedArchitectures asks for them`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:^21.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await xfs.writeJsonPromise(ppath.join(path, Filename.rc), {
+            supportedArchitectures: {
+              os: [`linux`],
+              cpu: [`x64`],
+              libc: [`glibc`, `musl`],
+            },
+          });
+
+          await run(`install`, {env: glibcSystem});
+
+          const allCachedFiles = await xfs.readdirPromise(ppath.join(path, `.yarn/cache`));
+          const nodeFiles = allCachedFiles.sort().filter(file => file.startsWith(`@yarnpkg-node-`));
+
+          expect(nodeFiles).toEqual([
+            expect.stringMatching(/@yarnpkg-node-linux-x64-builtin-21\.0\.0-/),
+            expect.stringMatching(/@yarnpkg-node-linux-x64-musl-builtin-21\.0\.0-/),
+          ]);
+        }),
+      );
+    });
 
     describe(`Monorepo support`, () => {
       test(
@@ -91,6 +287,7 @@ describe(`Features`, () => {
               env: {
                 YARN_CPU_OVERRIDE: `x64`,
                 YARN_OS_OVERRIDE: `linux`,
+                YARN_LIBC_OVERRIDE: `glibc`,
               },
             });
 
@@ -114,6 +311,7 @@ describe(`Features`, () => {
             env: {
               YARN_CPU_OVERRIDE: `x64`,
               YARN_OS_OVERRIDE: `linux`,
+              YARN_LIBC_OVERRIDE: `glibc`,
             },
           });
 
@@ -133,11 +331,217 @@ describe(`Features`, () => {
             env: {
               YARN_CPU_OVERRIDE: `x64`,
               YARN_OS_OVERRIDE: `linux`,
+              YARN_LIBC_OVERRIDE: `glibc`,
             },
           });
 
           const {stdout} = await run(`node`, `--version`);
           expect(stdout.trim()).toMatch(/^node-v22.0.0-linux-x64$/);
+        }),
+      );
+    });
+
+    describe(`Upgrades`, () => {
+      const env = {
+        YARN_CPU_OVERRIDE: `x64`,
+        YARN_OS_OVERRIDE: `linux`,
+      };
+
+      test(
+        `it should move the lockfile to the best release when running 'yarn up' with a builtin range`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:>=20.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env});
+
+          // Simulates a lockfile generated back when 20.0.0 was the latest release
+          const lockfilePath = ppath.join(path, Filename.lockfile);
+          const lockfile = await xfs.readFilePromise(lockfilePath, `utf8`);
+          await xfs.writeFilePromise(lockfilePath, lockfile.replaceAll(`22.0.0`, `20.0.0`));
+
+          await run(`install`, {env});
+          await expect(run(`node`, `--version`)).resolves.toMatchObject({
+            stdout: `node-v20.0.0-linux-x64\n`,
+          });
+
+          await run(`up`, `@yarnpkg/node@builtin:>=20.0.0`, {env});
+
+          await expect(yarn.readManifest(path)).resolves.toMatchObject({
+            dependencies: {
+              [`@yarnpkg/node`]: `builtin:>=20.0.0`,
+            },
+          });
+
+          await expect(run(`node`, `--version`)).resolves.toMatchObject({
+            stdout: `node-v22.0.0-linux-x64\n`,
+          });
+        }),
+      );
+
+      test(
+        `it should upgrade to the latest release when running 'yarn up' with the package name only`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:^20.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env});
+
+          await run(`up`, `@yarnpkg/node`, {env});
+
+          await expect(yarn.readManifest(path)).resolves.toMatchObject({
+            dependencies: {
+              [`@yarnpkg/node`]: `builtin:^22.0.0`,
+            },
+          });
+
+          await expect(run(`node`, `--version`)).resolves.toMatchObject({
+            stdout: `node-v22.0.0-linux-x64\n`,
+          });
+        }),
+      );
+
+      test(
+        `it should honor the range modifiers when running 'yarn up' with the package name only`,
+        makeTemporaryEnv({
+          devDependencies: {
+            [`@yarnpkg/node`]: `builtin:^20.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env});
+
+          await run(`up`, `@yarnpkg/node`, `--exact`, {env});
+
+          await expect(yarn.readManifest(path)).resolves.toMatchObject({
+            devDependencies: {
+              [`@yarnpkg/node`]: `builtin:22.0.0`,
+            },
+          });
+        }),
+      );
+
+      test(
+        `it should keep using the builtin releases when running 'yarn up' with a bare semver range`,
+        makeTemporaryEnv({
+          dependencies: {
+            [`@yarnpkg/node`]: `builtin:^20.0.0`,
+          },
+        }, async ({path, run, source}) => {
+          await run(`install`, {env});
+
+          await run(`up`, `@yarnpkg/node@^21.0.0`, {env});
+
+          await expect(yarn.readManifest(path)).resolves.toMatchObject({
+            dependencies: {
+              [`@yarnpkg/node`]: `builtin:^21.0.0`,
+            },
+          });
+
+          await expect(run(`node`, `--version`)).resolves.toMatchObject({
+            stdout: `node-v21.0.0-linux-x64\n`,
+          });
+        }),
+      );
+
+      test(
+        `it should upgrade the Node.js release provided by a workspace profile`,
+        makeTemporaryEnv({}, async ({path, run, source}) => {
+          await xfs.writeFilePromise(ppath.join(path, Filename.rc), [
+            `workspaceProfiles:`,
+            `  default:`,
+            `    devDependencies:`,
+            `      "@yarnpkg/node": builtin:^20.0.0`,
+            ``,
+          ].join(`\n`));
+
+          await run(`install`, {env});
+
+          await expect(run(`node`, `--version`)).resolves.toMatchObject({
+            stdout: `node-v20.0.0-linux-x64\n`,
+          });
+
+          await run(`up`, `@yarnpkg/node`, {env});
+
+          await expect(xfs.readFilePromise(ppath.join(path, Filename.rc), `utf8`)).resolves.toEqual([
+            `workspaceProfiles:`,
+            `  default:`,
+            `    devDependencies:`,
+            `      "@yarnpkg/node": "builtin:^22.0.0"`,
+            ``,
+          ].join(`\n`));
+
+          await expect(run(`node`, `--version`)).resolves.toMatchObject({
+            stdout: `node-v22.0.0-linux-x64\n`,
+          });
+        }),
+      );
+    });
+
+    describe(`Adding Node.js`, () => {
+      const env = {
+        YARN_CPU_OVERRIDE: `x64`,
+        YARN_OS_OVERRIDE: `linux`,
+      };
+
+      test(
+        `it should add the latest release through the builtin protocol when running 'yarn add' with the package name only`,
+        makeTemporaryEnv({}, async ({path, run, source}) => {
+          await run(`add`, `@yarnpkg/node`, {env});
+
+          await expect(yarn.readManifest(path)).resolves.toMatchObject({
+            dependencies: {
+              [`@yarnpkg/node`]: `builtin:^22.0.0`,
+            },
+          });
+
+          await expect(run(`node`, `--version`)).resolves.toMatchObject({
+            stdout: `node-v22.0.0-linux-x64\n`,
+          });
+        }),
+      );
+
+      test(
+        `it should honor the range modifiers and the target field when running 'yarn add' with the package name only`,
+        makeTemporaryEnv({}, async ({path, run, source}) => {
+          await run(`add`, `--dev`, `--exact`, `@yarnpkg/node`, {env});
+
+          await expect(yarn.readManifest(path)).resolves.toMatchObject({
+            devDependencies: {
+              [`@yarnpkg/node`]: `builtin:22.0.0`,
+            },
+          });
+        }),
+      );
+
+      test(
+        `it should use the builtin protocol when running 'yarn add' with a bare semver range`,
+        makeTemporaryEnv({}, async ({path, run, source}) => {
+          await run(`add`, `@yarnpkg/node@^20.0.0`, {env});
+
+          await expect(yarn.readManifest(path)).resolves.toMatchObject({
+            dependencies: {
+              [`@yarnpkg/node`]: `builtin:^20.0.0`,
+            },
+          });
+
+          await expect(run(`node`, `--version`)).resolves.toMatchObject({
+            stdout: `node-v20.0.0-linux-x64\n`,
+          });
+        }),
+      );
+
+      test(
+        `it should use the builtin protocol when running 'yarn add' with the latest tag`,
+        makeTemporaryEnv({}, async ({path, run, source}) => {
+          await run(`add`, `@yarnpkg/node@latest`, {env});
+
+          await expect(yarn.readManifest(path)).resolves.toMatchObject({
+            dependencies: {
+              [`@yarnpkg/node`]: `builtin:^22.0.0`,
+            },
+          });
         }),
       );
     });
@@ -154,6 +558,7 @@ describe(`Features`, () => {
             env: {
               YARN_CPU_OVERRIDE: `x64`,
               YARN_OS_OVERRIDE: `linux`,
+              YARN_LIBC_OVERRIDE: `glibc`,
             },
           });
 
@@ -184,6 +589,7 @@ describe(`Features`, () => {
             env: {
               YARN_CPU_OVERRIDE: `x64`,
               YARN_OS_OVERRIDE: `linux`,
+              YARN_LIBC_OVERRIDE: `glibc`,
             },
           });
 
@@ -215,6 +621,7 @@ describe(`Features`, () => {
             env: {
               YARN_CPU_OVERRIDE: `x64`,
               YARN_OS_OVERRIDE: `linux`,
+              YARN_LIBC_OVERRIDE: `glibc`,
             },
           });
 
@@ -251,6 +658,7 @@ describe(`Features`, () => {
             env: {
               YARN_CPU_OVERRIDE: `x64`,
               YARN_OS_OVERRIDE: `linux`,
+              YARN_LIBC_OVERRIDE: `glibc`,
             },
           });
 
