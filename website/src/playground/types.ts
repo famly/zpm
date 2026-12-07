@@ -27,6 +27,8 @@ export type PlaygroundTutorialManifest = {
   /** The edits the tutorial text refers to, to wait for them to be made. */
   checks?: Array<PlaygroundCheck>;
   description: string;
+  /** Whether the sandbox runs `yarn init` before starting the tutorial; defaults to true. */
+  init?: boolean;
   /** Files opened in the editor when the tutorial starts. */
   open?: Array<string>;
   title: string;
@@ -43,6 +45,13 @@ export type PlaygroundStep = {
    * without one complete as soon as their checks pass.
    */
   command: {
+    /**
+     * Set for a command that keeps running until the reader stops it (a
+     * watcher, an interactive interface), which fast-forwarding does on their
+     * behalf with Ctrl+C: once the command printed `until`, when the text
+     * tells the reader to wait for it, or else once it settled.
+     */
+    interactive: {until: string | null} | null;
     line: string;
     /** Whether the command is meant to fail; by default it has to succeed. */
     mayFail: boolean;
@@ -61,6 +70,8 @@ export type PlaygroundTutorial = {
   description: string;
   files: Array<PlaygroundFile>;
   id: string;
+  /** Whether the sandbox runs `yarn init` before starting the tutorial. */
+  init: boolean;
   /** What `_tutorial.md` says before its first step, as html. */
   intro: string;
   open: Array<string>;

@@ -25,6 +25,11 @@ pub struct PackageMeta {
 
     #[serde(default, skip_serializing_if = "zpm_utils::is_default")]
     pub unplugged: Option<bool>,
+
+    /// Whether the package is only downloaded once its binaries are called
+    /// (cf the `lazy` module)
+    #[serde(default, skip_serializing_if = "zpm_utils::is_default")]
+    pub lazy: Option<bool>,
 }
 
 #[serde_as]
@@ -82,6 +87,14 @@ pub fn fs_remove_nm(nm_path: Path) -> Result<(), Error> {
             Ok(())
         },
     }
+}
+
+/// Whether [`fs_extract_archive`] already extracted an archive at this
+/// destination (it'd then return `false` without doing anything).
+pub fn is_extracted(destination: &Path) -> bool {
+    destination
+        .with_join_str(".ready")
+        .fs_exists()
 }
 
 pub fn fs_extract_archive(destination: &Path, package_data: &PackageData) -> Result<bool, Error> {
@@ -181,10 +194,23 @@ fn fs_extract_archive_impl(destination: &Path, package_data: &PackageData, mode:
     let package_subpath
         = package_data.package_subpath();
 
-    let package_bytes = match package_data {
-        PackageData::Zip {archive_path, ..} => archive_path.fs_read()?,
-        _ => panic!("Expected a zip archive"),
+    let PackageData::Zip {archive_path, ..} = package_data else {
+        panic!("Expected a zip archive");
     };
+
+    // The archive is only read in memory if copying its files failed (say,
+    // it's damaged), which then reports the same error as it always did.
+    // Only the classic mode copies them: the others hash their content.
+    #[cfg(target_os = "linux")]
+    if matches!(mode, ExtractMode::Classic) && fs_copy_archive_files(destination, archive_path, &package_subpath).is_ok() {
+        ready_path
+            .fs_write(vec![])?;
+
+        return Ok(true);
+    }
+
+    let package_bytes
+        = archive_path.fs_read()?;
 
     let entries
         = zpm_formats::zip::entries_from_zip(&package_bytes)?
@@ -220,6 +246,123 @@ fn fs_extract_archive_impl(destination: &Path, package_data: &PackageData, mode:
     }
 
     Ok(!already_extracted)
+}
+
+/// Writes the files of an archive into `destination` without loading the
+/// archive in memory: the data of the stored (uncompressed) entries is
+/// copied by the kernel with `copy_file_range`, and only the compressed
+/// ones go through us. On the filesystems that support it (Btrfs, XFS),
+/// the files then share their blocks with the archive rather than being
+/// copied, as long as their data starts on a block in the archive.
+#[cfg(target_os = "linux")]
+fn fs_copy_archive_files(destination: &Path, archive_path: &Path, package_subpath: &Path) -> Result<(), Error> {
+    use std::io::Write;
+
+    let locations
+        = zpm_formats::zip::read_zip_entry_locations(archive_path)?;
+
+    let archive
+        = std::fs::File::open(archive_path.to_path_buf())
+            .map_err(PathError::from)?;
+
+    for location in locations {
+        let Some(name) = location.name.strip_prefix(package_subpath) else {
+            continue;
+        };
+
+        let target_path = destination
+            .with_join(&name);
+
+        target_path.fs_create_parent()?;
+
+        let mut target = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(target_path.to_path_buf())
+            .map_err(PathError::from)?;
+
+        if location.compression_method == 0 {
+            copy_file_range_all(&archive, location.data_offset, &target, location.compressed_size)
+                .map_err(PathError::from)?;
+        } else {
+            target.write_all(&location.read_data(&archive)?)
+                .map_err(PathError::from)?;
+        }
+
+        target_path
+            .fs_set_mode(location.mode)?;
+    }
+
+    Ok(())
+}
+
+/// Copies `len` bytes of `source`, from `offset`, to the current position
+/// of `target`, in the kernel. Falls back to copying them through a buffer
+/// where the kernel can't (across filesystems on some kernels, or on the
+/// filesystems that don't support it).
+#[cfg(target_os = "linux")]
+fn copy_file_range_all(source: &std::fs::File, offset: u64, target: &std::fs::File, len: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let mut source_offset
+        = offset as libc::loff_t;
+    let mut remaining
+        = len;
+
+    while remaining > 0 {
+        // Not `libc::copy_file_range`: with fat LTO, rustc may keep std's weak declaration of the
+        // function, which static musl builds resolve to null (https://github.com/rust-lang/rust/issues/154439)
+        let copied = unsafe {
+            libc::syscall(libc::SYS_copy_file_range, source.as_raw_fd(), &mut source_offset as *mut libc::loff_t, target.as_raw_fd(), std::ptr::null_mut::<libc::loff_t>(), remaining as libc::size_t, 0 as libc::c_uint)
+        };
+
+        if copied < 0 {
+            let error
+                = std::io::Error::last_os_error();
+
+            return match error.raw_os_error() {
+                Some(libc::EXDEV | libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
+                    => copy_range_with_buffer(source, source_offset as u64, target, remaining),
+
+                _ => Err(error),
+            };
+        }
+
+        if copied == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+
+        remaining -= copied as u64;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_range_with_buffer(source: &std::fs::File, offset: u64, mut target: &std::fs::File, len: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+
+    let mut buffer
+        = vec![0u8; len.min(1 << 20) as usize];
+
+    let mut position
+        = offset;
+    let end
+        = offset + len;
+
+    while position < end {
+        let chunk
+            = ((end - position) as usize).min(buffer.len());
+
+        source.read_exact_at(&mut buffer[..chunk], position)?;
+        target.write_all(&buffer[..chunk])?;
+
+        position += chunk as u64;
+    }
+
+    Ok(())
 }
 
 /// Why a file was copied instead of hardlinked.
@@ -718,30 +861,56 @@ fn link_into_cas(target_path: &Path, data: &[u8], mode: u32, index_root: &Path) 
         .lock()
         .unwrap();
 
-    let mut needs_rewrite = !index_path.fs_exists();
+    // A single stat tells whether the entry exists, and whether it got
+    // written to since the last install (mtime != SAFE_TIME).
+    let existing_metadata
+        = index_path.fs_metadata_if_exists()?;
 
-    if !needs_rewrite {
-        // mtime != SAFE_TIME ⇒ external write since the last install.
-        if let Ok(metadata) = index_path.fs_metadata() {
-            let mtime_secs = metadata.modified().ok()
-                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs() as i64);
+    let needs_rewrite = existing_metadata.as_ref().is_none_or(|metadata| {
+        let mtime_secs = metadata.modified().ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64);
 
-            if mtime_secs != Some(CAS_SAFE_TIME_SECS) {
-                needs_rewrite = true;
-            }
-        }
-    }
+        mtime_secs != Some(CAS_SAFE_TIME_SECS)
+    });
 
     if needs_rewrite {
         // Write through the existing path: cross-project hardlinks
-        // inherit the repair without losing inode identity.
+        // inherit the repair without losing inode identity. Read-only
+        // entries (0o555 files, or an install that failed halfway) need
+        // their write access back first.
+        if existing_metadata.as_ref().is_some_and(|metadata| !metadata_is_owner_writable(metadata)) {
+            index_path.fs_set_mode(mode_bits | 0o200)?;
+        }
+
         index_path.fs_write(data)?;
-        index_path.fs_set_mode(mode_bits)?;
+
+        // Opens the file for writing, so it must run before the read-only
+        // permissions are applied
         set_safe_mtime(&index_path)?;
+
+        index_path.fs_set_mode(mode_bits)?;
     }
 
     ensure_hardlink(target_path, &index_path, data)
+}
+
+/// Whether the owner write bit is set, which rewriting the file in place
+/// requires. Windows doesn't track it in the file permissions (and
+/// `fs_set_mode` can't change it there), so files are always reported as
+/// writable.
+fn metadata_is_owner_writable(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o200 != 0
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
 }
 
 fn set_safe_mtime(path: &Path) -> Result<(), Error> {

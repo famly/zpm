@@ -10,9 +10,9 @@ use super::{
     coordinator::{start_daemon_inline_with_handle, DaemonShutdownHandle},
     coordinator_commands::CoordinatorCommand,
     ipc::{
-        AttachedLongLivedTask, BufferedOutputLine, DaemonMessage, DaemonNotification, DaemonRequest,
-        DaemonMeta, DaemonRequestEnvelope, DaemonResponse, LongLivedTaskInfo, SubscriptionScope, TaskEvent,
-        TaskSubscription, DAEMON_SERVER_ENV_NAME, daemon_url,
+        AttachedPersistentTask, BufferedOutputLine, DaemonMessage, DaemonNotification, DaemonRequest,
+        DaemonMeta, DaemonRequestEnvelope, DaemonResponse, DeclaredTaskInfo, PersistentTaskInfo,
+        SubscriptionScope, TaskEvent, TaskSubscription, TaskfileError, DAEMON_SERVER_ENV_NAME, daemon_url,
     },
     scheduler::ContextualTaskId,
 };
@@ -39,8 +39,8 @@ pub struct PushTasksResult {
     pub task_ids: Vec<ContextualTaskId>,
     /// Total number of dependency tasks (excluding target tasks)
     pub dependency_count: usize,
-    /// Long-lived tasks that we attached to (already running)
-    pub attached_long_lived: Vec<AttachedLongLivedTask>,
+    /// Persistent tasks that we attached to (already running)
+    pub attached_persistent: Vec<AttachedPersistentTask>,
 }
 
 /// Handle to a standalone daemon running in-process that can be aborted when no longer needed.
@@ -404,10 +404,10 @@ impl DaemonClient {
             };
 
         match self.send_request(request).await? {
-            DaemonResponse::TasksEnqueued { task_ids, dependency_count, attached_long_lived } => Ok(PushTasksResult {
+            DaemonResponse::TasksEnqueued { task_ids, dependency_count, attached_persistent } => Ok(PushTasksResult {
                 task_ids,
                 dependency_count,
-                attached_long_lived,
+                attached_persistent,
             }),
             DaemonResponse::Error { message } => Err(Error::TaskPushFailed(message)),
             _ => Err(Error::IpcError("Unexpected response".to_string())),
@@ -435,10 +435,10 @@ impl DaemonClient {
         ).await
     }
 
-    pub async fn list_long_lived_tasks(&mut self) -> Result<Vec<LongLivedTaskInfo>, Error> {
+    pub async fn list_persistent_tasks(&mut self) -> Result<Vec<PersistentTaskInfo>, Error> {
         self.request(
-            DaemonRequest::ListLongLivedTasks,
-            |r| match r { DaemonResponse::LongLivedTaskList { tasks } => Some(tasks), _ => None },
+            DaemonRequest::ListPersistentTasks,
+            |r| match r { DaemonResponse::PersistentTaskList { tasks } => Some(tasks), _ => None },
         ).await
     }
 
@@ -476,6 +476,32 @@ impl DaemonClient {
         self.request(
             DaemonRequest::GetTaskHistory,
             |r| match r { DaemonResponse::TaskHistory { events } => Some(events), _ => None },
+        ).await
+    }
+
+    /// List the tasks declared in the taskfiles of the project, along with
+    /// the errors of the taskfiles that couldn't be parsed
+    pub async fn list_declared_tasks(&mut self) -> Result<(Vec<DeclaredTaskInfo>, Vec<TaskfileError>), Error> {
+        self.request(
+            DaemonRequest::ListDeclaredTasks,
+            |r| match r { DaemonResponse::DeclaredTaskList { tasks, errors } => Some((tasks, errors)), _ => None },
+        ).await
+    }
+
+    /// Receive the status notifications of every task the daemon runs
+    /// (whoever pushed them), and their output lines when `output` is set
+    pub async fn watch_tasks(&mut self, output: bool) -> Result<(), Error> {
+        self.request(
+            DaemonRequest::WatchTasks { output },
+            |r| match r { DaemonResponse::TasksWatched => Some(()), _ => None },
+        ).await
+    }
+
+    /// Request a graceful shutdown of the daemon
+    pub async fn shutdown(&mut self) -> Result<(), Error> {
+        self.request(
+            DaemonRequest::Shutdown,
+            |r| match r { DaemonResponse::ShuttingDown => Some(()), _ => None },
         ).await
     }
 }

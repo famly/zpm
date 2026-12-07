@@ -224,7 +224,7 @@ describe(`Commands`, () => {
 
           await expect(run(`install`, `--immutable`)).rejects.toMatchObject({
             code: 1,
-            stdout: expect.stringMatching(/The lockfile would have been modified by this install[^]*Lockfile changes[^]*\+ +"one-fixed-dep": "1\.0\.0"/),
+            stdout: expect.stringMatching(/The lockfile would have been modified by this install[^]*Lockfile changes[^]*\+ +"one-fixed-dep@npm:1\.0\.0": \{/),
           });
 
           await expect(getLinkerOutput()).resolves.toEqual(linkerOutput);
@@ -372,7 +372,7 @@ describe(`Commands`, () => {
         expect(code).toEqual(1);
 
         expect(stdout).toContain(`The lockfile would have been modified by this install`);
-        expect(stdout).toMatch(/\+ +"no-deps-bins": "1\.0\.0"/);
+        expect(stdout).toMatch(/\+ +"no-deps-bins@npm:1\.0\.0": \{/);
 
         // Running an install fixes both, no need to mention the other one
         expect(stdout).not.toContain(`sorted alphabetically`);
@@ -1399,6 +1399,35 @@ describe(`Commands`, () => {
     );
 
     describe(`up-to-date fast path`, () => {
+      it(
+        `it should restore a pnpm workspace's node_modules without re-extracting unchanged packages`,
+        makeTemporaryEnv({
+          private: true,
+          workspaces: [`ws`],
+        }, {
+          nodeLinker: `pnpm`,
+        }, async ({path, run, source}) => {
+          await xfs.mkdirPromise(ppath.join(path, `ws`));
+          await xfs.writeJsonPromise(ppath.join(path, `ws/package.json`), {
+            name: `ws`,
+            dependencies: {
+              [`no-deps`]: `1.0.0`,
+            },
+          });
+          await run(`install`, `--no-force`);
+
+          const packagePath = await xfs.realpathPromise(ppath.join(path, `ws/node_modules/no-deps`));
+          const marker = ppath.join(packagePath, `marker`);
+          await xfs.writeFilePromise(marker, ``);
+          await xfs.removePromise(ppath.join(path, `ws/node_modules`));
+
+          await run(`install`, `--no-force`);
+
+          await expect(source(`require('./ws/node_modules/no-deps')`)).resolves.toEqual({name: `no-deps`, version: `1.0.0`});
+          await expect(xfs.existsPromise(marker)).resolves.toEqual(true);
+        }),
+      );
+
       test(
         `it should skip the install when nothing changed since the previous one`,
         makeTemporaryEnv({

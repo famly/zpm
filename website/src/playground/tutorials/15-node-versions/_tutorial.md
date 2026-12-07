@@ -1,78 +1,71 @@
-None of the tutorials ran any JavaScript so far, and for a good reason: this sandbox doesn't have Node.js. On a real machine the problem is usually the opposite: Node.js is there, but not necessarily the release the project was written for. Version managers such as nvm help, as long as everyone remembers to use them.
+Earlier tutorials ran shell commands rather than your own JavaScript code. On a real machine, the problem with Node.js is rarely that it's missing—it's that it isn't the version the project expects. Version managers like nvm help, as long as everyone remembers to switch.
 
-Yarn's take is that the runtime is a dependency like any other: declared by the project, locked, and installed along with the rest.
+Yarn treats the runtime as part of the project instead: declared in the repository, locked in `yarn.lock`, and installed automatically.
+
+Every project in this playground was initialized by `yarn init`, which creates a [.node-version](file:.node-version) file next to `package.json`. It records the latest major release of Node.js when the project was created (for example, `24` means the latest 24.x release). Version managers like nvm and fnm read this same file, and Python projects work the same way with `.python-version`.
 
 ## Start the api
 
-This project has two workspaces, `@acme/api` and `@acme/web`. Each has a `start` script that runs `node index.js`. Try the first one.
+This project has two workspaces, `@acme/api` and `@acme/web`. Each has a `start` script running `node index.js`, even though neither manifest mentions Node.js. Start `@acme/api`:
 
-```sh fails
+```sh
 yarn workspace @acme/api start
 ```
 
-No Node.js, no script. The message also gives away the fix: the project has to depend on `@yarnpkg/node`.
+> Node.js weighs over 100 MB, and starting it takes roughly ten seconds here because the sandbox emulates its CPU. On a real machine it starts instantly.
 
-## Declare Node.js for every workspace
+The script found `node` and ran—after Yarn downloaded it on demand. The progress bar before the script's output is Yarn fetching the Node.js release locked for `.node-version`. Regular installs don't download Node.js; the first command that actually calls `node` does, so CI jobs or contributors who never run JavaScript don't pay for the download.
 
-`@yarnpkg/node` is the name Node.js goes by. The `builtin:` protocol in front of its range tells Yarn that it isn't a package of the npm registry.
+## Inspect the locked runtime
 
-Like a compiler or a test runner, it's a development dependency that all workspaces need, at the same version: a job for the `default` workspace profile, which applies to every workspace of the project. Declare it in [.yarnrc.yml](file:.yarnrc.yml):
-
-```diff yaml
- # The settings of this project.
-+
-+workspaceProfiles:
-+  default:
-+    devDependencies:
-+      "@yarnpkg/node": builtin:^24
-```
-
-<!-- check: node-profile -->
-
-Then install. Node.js weighs over a hundred megabytes, so this takes longer than the installs you ran so far.
-
-```sh
-yarn install
-```
-
-Yarn resolved several packages, and fetched one. What it resolved is `@yarnpkg/node` and the builds of the release it picked, one for each system it runs on: Linux, macOS and Windows, on x64 and arm64 processors. All of them are recorded in [yarn.lock](file:yarn.lock), so that the lockfile is the same on every machine; only the build made for this one was downloaded.
-
-> In a project made of a single package, `yarn add --dev @yarnpkg/node@builtin:^24` does all of this in one command. The dependency is then listed in `package.json`.
-
-## See who depends on it
-
-Neither workspace had its `package.json` changed: [packages/api/package.json](file:packages/api/package.json) still doesn't mention Node.js. Ask Yarn what depends on the build it installed; the pattern stands for whichever one that is.
+Check how Node.js appears in the dependency graph:
 
 ```sh
 yarn why "@yarnpkg/node-*"
 ```
 
-The build for Linux on arm64, which is what this sandbox runs on, and the three workspaces of the project that depend on it, root included. Each of them does through `builtin:^24`: the range of the profile, as if they had all declared it.
+Node.js is tracked as `@yarnpkg/node`, with platform-specific builds such as `@yarnpkg/node-linux-arm64-musl` for this sandbox. Its only dependent is the root workspace: Yarn attaches the engine from `.node-version` to the root workspace and exposes its `node` binary on `PATH` for every package in the project without adding edges to their dependency trees.
 
-They also share the exact release shown here, the one recorded in the lockfile. Everyone installing the project gets that one, on a laptop as on CI, until someone decides to upgrade it.
+The resolved release is stored in [yarn.lock](file:yarn.lock) alongside builds for every supported platform (Linux, macOS, and Windows on x64 and arm64), keeping the lockfile identical across machines. Everyone installing the project gets that exact release, locally and on CI, until someone upgrades it.
 
-## Run the project's Node.js
+## Run the project's Node.js directly
 
-`yarn node` runs the Node.js of the project, with the arguments it's given.
+`yarn node` runs the project's locked Node.js binary directly. Since it's already downloaded, there's nothing left to fetch:
 
 ```sh
 yarn node --version
 ```
 
-The release that was locked, no matter which Node.js the machine has, if any.
+You get the exact release from `yarn.lock`, regardless of whatever Node.js version is (or isn't) installed globally.
+
+## Pin another release for one workspace
+
+`.node-version` sets the default for the whole repository. If one workspace needs a different version—say `@acme/web` isn't ready for the latest major yet—declare `@yarnpkg/node` in [packages/web/package.json](file:packages/web/package.json):
+
+```diff json
+   "scripts": {
+     "start": "node index.js"
+-  }
++  },
++  "devDependencies": {
++    "@yarnpkg/node": "builtin:^22"
++  }
+```
+
+The `builtin:` protocol tells Yarn this is a built-in runtime package rather than an npm registry package.
+
+<!-- check: web-node -->
+
+> Running `yarn workspace @acme/web add --dev @yarnpkg/node@^22` writes the same entry—Yarn recognizes `@yarnpkg/node` as a built-in package automatically.
 
 ## Start every workspace
 
-Scripts get it too, without anything to configure. Run the `start` script of all the workspaces that have one.
-
-> Starting Node.js takes about ten seconds in here, because the sandbox emulates the processor it runs on. It's instant on a real machine.
+Run `start` across every workspace that defines it. Yarn notices the manifest change, updates the install (downloading Node.js 22 for `@acme/web`), and runs both scripts:
 
 ```sh
 yarn workspaces foreach --all run start
 ```
 
-Both run on the same Node.js, which neither of them asked for. So do `yarn exec` and the binaries of your dependencies (`yarn tsc`, `yarn eslint`…). No setup step, no version manager, no "which Node.js are you on?": cloning the project and running `yarn install` is all it takes.
+`@acme/api` runs on the project's `.node-version` engine while `@acme/web` runs on Node.js 22. The same applies to `yarn exec` and dependency binaries (`yarn tsc`, `yarn eslint`, ...) from any workspace.
 
-To move to a newer Node.js 24 later on, run `yarn up -R @yarnpkg/node`, which refreshes the release locked for the range. For another major, change the range in the profile and install.
-
-> A workspace that has to stay on another release can declare its own `@yarnpkg/node` in its `package.json`: what a workspace declares takes precedence over profiles. See [Node.js versioning](/concepts/nvm).
+To pick up newer patches within the same major release later, run `yarn up -R @yarnpkg/node`. To move to a new major release, update `.node-version` and run `yarn install`. See [Node.js versioning](/concepts/nvm) for more, including Python support.

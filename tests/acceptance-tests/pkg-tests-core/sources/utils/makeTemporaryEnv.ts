@@ -29,6 +29,8 @@ const baseEnv = (nativePath: string, nativeHomePath: string, registryUrl: string
   [`YARN_UNSAFE_HTTP_WHITELIST`]: new URL(registryUrl).hostname,
   [`YARN_NODE_DIST_URL`]: `${registryUrl}/node/dist`,
   [`YARN_NODE_UNOFFICIAL_DIST_URL`]: `${registryUrl}/node/unofficial`,
+  [`YARN_PYTHON_DOWNLOAD_MIRROR`]: `${registryUrl}/python/download`,
+  [`YARN_PYTHON_LATEST_RELEASE_URL`]: `${registryUrl}/python/latest-release.json`,
   // Otherwise we'd send telemetry event when running tests
   [`YARN_ENABLE_TELEMETRY`]: `0`,
   // Otherwise snapshots relying on this would break each time it's bumped
@@ -57,7 +59,7 @@ const baseEnv = (nativePath: string, nativeHomePath: string, registryUrl: string
   // Berry security defaults would otherwise break the existing test suite;
   // dedicated tests for each feature override these via withConfig.
   [`YARN_ENABLE_SCRIPTS`]: `true`,
-  [`YARN_APPROVED_GIT_REPOSITORIES`]: `**`,
+  [`YARN_APPROVED_SOURCES`]: `**`,
   [`YARN_NPM_MINIMAL_AGE_GATE`]: `0`,
   [`YARN_PYTHON_VERSION`]: localPythonVersion,
   [`YARN_PYTHON_PREFERENCE`]: `system`,

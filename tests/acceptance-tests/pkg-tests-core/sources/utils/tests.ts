@@ -19,18 +19,105 @@ import * as sigstore                               from 'sigstore';
 import stream                                      from 'stream';
 import tarStream                                   from 'tar-stream';
 import * as t                                      from 'typanion';
-import {promisify}                                 from 'util';
+import {isDeepStrictEqual, promisify}              from 'util';
 import {v5 as uuidv5}                              from 'uuid';
 import zlib, {Gzip}                                from 'zlib';
 
-import {ExecResult}                                from './exec';
+import {ExecResult, compileWindowsProgram}         from './exec';
 import * as fsUtils                                from './fs';
 
 const deepResolve = require(`super-resolve`);
 const staticServer = serveStatic(npath.fromPortablePath(require(`pkg-tests-fixtures`)));
 const pypiRepositoryDir = npath.toPortablePath(`${require(`pkg-tests-fixtures`)}/repositories/pypi`);
 
+const fakeYarnBinaries = new Map<string, Promise<Buffer>>();
+
+/**
+ * The program shipped by the fake Yarn 6.x releases the test registry serves
+ * to Yarn Switch: it prints its version and exits.
+ *
+ * A shell script does the job on POSIX systems. Yarn Switch installs the
+ * releases as `yarn-bin.exe` on Windows, which only runs real executables,
+ * so we build one there.
+ */
+const getFakeYarnBinary = (version: string): Promise<Buffer> => {
+  return miscUtils.getFactoryWithDefault(fakeYarnBinaries, version, async () => {
+    const output = `Fake Yarn ${version}`;
+
+    if (process.platform !== `win32`)
+      return Buffer.from(`#!/usr/bin/env bash\necho "${output}"\nexit 0\n`);
+
+    // JSON strings are valid C# string literals
+    const binaryPath = compileWindowsProgram(`fake-yarn-${version}`, `class FakeYarn { static int Main() { System.Console.Out.Write(${JSON.stringify(`${output}\n`)}); return 0; } }\n`);
+
+    return await xfs.readFilePromise(binaryPath);
+  });
+};
+
 const ZIP_FIXED_DATE = new Date(`2000-01-01T00:00:00.000Z`);
+
+// The python-build-standalone releases served by the test registry; the
+// last one is the latest. Like the real releases, they contain a
+// prerelease that isn't valid semver.
+const PYTHON_RELEASES: Record<string, Array<string>> = {
+  [`20240101`]: [`3.11.8`, `3.12.1`],
+  // Not in the latest release, so only reachable by pinning the build
+  [`20240201`]: [`3.13.1`],
+  [`20240301`]: [`3.11.9`, `3.12.2`, `3.13.0a4`],
+};
+
+const PYTHON_LATEST_TAG = `20240301`;
+
+const PYTHON_TRIPLES = [
+  `x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu`,
+  `x86_64-unknown-linux-musl`,
+  `aarch64-unknown-linux-musl`,
+  `x86_64-apple-darwin`,
+  `aarch64-apple-darwin`,
+  `x86_64-pc-windows-msvc`,
+  `aarch64-pc-windows-msvc`,
+];
+
+const fakePythonTarballs = new Map<string, Promise<Buffer>>();
+
+// The fake builds only print their name; they must be generated the same
+// way each time, since their checksums are listed in the SHA256SUMS files.
+const getFakePythonTarball = (version: string, triple: string) => {
+  return miscUtils.getFactoryWithDefault(fakePythonTarballs, `${version}-${triple}`, async () => {
+    const [major, minor] = version.split(`.`);
+    const name = `cpython-${version}-${triple}`;
+
+    const tar = tarStream.pack();
+
+    if (triple.includes(`windows`)) {
+      tar.entry({name: `python/python.exe`, mode: 0o755, mtime: ZIP_FIXED_DATE}, name);
+    } else {
+      tar.entry({name: `python/bin/python${major}.${minor}`, mode: 0o755, mtime: ZIP_FIXED_DATE}, `#!/usr/bin/env bash\necho "${name}"\n`);
+      tar.entry({name: `python/bin/python3`, type: `symlink`, linkname: `python${major}.${minor}`, mtime: ZIP_FIXED_DATE});
+    }
+
+    tar.entry({name: `python/lib/python${major}.${minor}/os.py`, mode: 0o644, mtime: ZIP_FIXED_DATE}, `# ${name}\n`);
+    tar.finalize();
+
+    const data = await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Array<Buffer> = [];
+
+      tar.on(`data`, (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+      tar.on(`end`, () => resolve(Buffer.concat(chunks)));
+      tar.on(`error`, reject);
+    });
+
+    return zlib.gzipSync(data);
+  });
+};
+
+const nodeDistDownloadCounts = new Map<string, number>();
+
+/** How many times the given Node.js build (`node-v22.0.0-linux-x64`) got downloaded from the test registry. */
+export const getNodeDistDownloadCount = (name: string) => {
+  return nodeDistDownloadCounts.get(name) ?? 0;
+};
 
 type ZipEntry = {
   data: Buffer;
@@ -116,6 +203,8 @@ function generatePypiMetadata(name: string, version: string, release: PypiFixtur
 
   for (const requirement of release.requiresDist ?? [])
     lines.push(`Requires-Dist: ${requirement}`);
+
+  lines.push(...release.metadata ?? []);
 
   return `${lines.join(`\n`)}\n`;
 }
@@ -277,10 +366,12 @@ export const FEATURE_CHECKS = {
   // `lib/pythonX.Y/site-packages`, symlinked interpreter); see the
   // "Limitations" section of the pypi protocol documentation
   venvLinker: process.platform !== `win32`,
-  // The fake Yarn 6.x release served by the test registry (see
-  // `RequestType.YarnSwitchTarball`) is a shell script; Yarn Switch installs
-  // it as `yarn-bin.exe` on Windows, which can't execute it (os error 216)
-  runnableFakeYarnRelease: process.platform !== `win32`,
+  // Windows has nothing like SIGTERM: Ctrl-C events (see `exec.interrupt`)
+  // are the only way to ask a console program to stop, and Node's `kill`
+  // terminates the target right away without letting it react
+  sigterm: process.platform !== `win32`,
+  // Shell scripts can't be spawned as programs on Windows (os error 193)
+  executableShellScripts: process.platform !== `win32`,
 } as const;
 
 // Testing things inside a big-endian container takes forever
@@ -324,8 +415,15 @@ export enum RequestType {
   DistTagList = `distTagList`,
   DistTagAdd = `distTagAdd`,
   DistTagRemove = `distTagRemove`,
+  PackumentGet = `packumentGet`,
+  PackumentUpdate = `packumentUpdate`,
+  PackageUnpublish = `packageUnpublish`,
+  TarballDelete = `tarballDelete`,
   NodeDistIndex = `nodeDistIndex`,
   NodeDistTarball = `nodeDistTarball`,
+  PythonLatestRelease = `pythonLatestRelease`,
+  PythonSums = `pythonSums`,
+  PythonTarball = `pythonTarball`,
   OtelTraces = `otelTraces`,
   YarnSwitchInfo = `yarnSwitchInfo`,
   YarnSwitchTarball = `yarnSwitchTarball`,
@@ -414,6 +512,30 @@ export type Request = {
   localName: string;
   tag: string;
 } | {
+  registry?: string;
+  type: RequestType.PackumentGet;
+  scope?: string;
+  localName: string;
+} | {
+  registry?: string;
+  type: RequestType.PackumentUpdate;
+  scope?: string;
+  localName: string;
+  rev: string;
+} | {
+  registry?: string;
+  type: RequestType.PackageUnpublish;
+  scope?: string;
+  localName: string;
+  rev: string;
+} | {
+  registry?: string;
+  type: RequestType.TarballDelete;
+  scope?: string;
+  localName: string;
+  filename: string;
+  rev: string;
+} | {
   type: RequestType.NodeDistIndex;
   unofficial: boolean;
 } | {
@@ -421,6 +543,16 @@ export type Request = {
   name: string;
   version: string;
   unofficial: boolean;
+  zip: boolean;
+} | {
+  type: RequestType.PythonLatestRelease;
+} | {
+  type: RequestType.PythonSums;
+  tag: string;
+} | {
+  type: RequestType.PythonTarball;
+  tag: string;
+  filename: string;
 } | {
   type: RequestType.OtelTraces;
   body?: unknown;
@@ -523,6 +655,85 @@ const RELEASE_DATE_PACKAGES: Record<string, Record<string, number | string>> = {
     "1.0.0": new Date(new Date().getTime() - /* 2 days */ 1000 * 60 * 60 * 24 * 2).toISOString(),
     "1.1.0": new Date(new Date().getTime() - /* 2 hours */ 1000 * 60 * 60 * 2).toISOString(),
   },
+  // The packages of TRUST_EVIDENCE_PACKAGES
+  "trust-downgrade": {
+    "1.0.0": new Date(new Date().getTime() - /* 10 days */ 1000 * 60 * 60 * 24 * 10).toISOString(),
+    "1.1.0": new Date(new Date().getTime() - /* 8 days */ 1000 * 60 * 60 * 24 * 8).toISOString(),
+    "1.2.0": new Date(new Date().getTime() - /* 6 days */ 1000 * 60 * 60 * 24 * 6).toISOString(),
+  },
+  "trust-provenance": {
+    "1.0.0": new Date(new Date().getTime() - /* 10 days */ 1000 * 60 * 60 * 24 * 10).toISOString(),
+    "1.1.0": new Date(new Date().getTime() - /* 8 days */ 1000 * 60 * 60 * 24 * 8).toISOString(),
+    "1.2.0": new Date(new Date().getTime() - /* 6 days */ 1000 * 60 * 60 * 24 * 6).toISOString(),
+  },
+  "trust-prerelease": {
+    "1.0.0": new Date(new Date().getTime() - /* 10 days */ 1000 * 60 * 60 * 24 * 10).toISOString(),
+    "2.0.0-beta.1": new Date(new Date().getTime() - /* 8 days */ 1000 * 60 * 60 * 24 * 8).toISOString(),
+    "1.1.0": new Date(new Date().getTime() - /* 6 days */ 1000 * 60 * 60 * 24 * 6).toISOString(),
+    "2.0.0-beta.2": new Date(new Date().getTime() - /* 4 days */ 1000 * 60 * 60 * 24 * 4).toISOString(),
+  },
+  "trust-staged": {
+    "1.0.0": new Date(new Date().getTime() - /* 10 days */ 1000 * 60 * 60 * 24 * 10).toISOString(),
+    "1.1.0": new Date(new Date().getTime() - /* 8 days */ 1000 * 60 * 60 * 24 * 8).toISOString(),
+  },
+};
+
+type TrustEvidence = `provenance` | `trustedPublisher` | `stagedPublish`;
+
+// The trust evidence of the versions of some packages (see npmTrustPolicy),
+// which the registry exposes as npm does; their other versions don't have any.
+const TRUST_EVIDENCE_PACKAGES: Record<string, Record<string, TrustEvidence>> = {
+  // Trusted publisher, then provenance only, then nothing
+  "trust-downgrade": {
+    "1.0.0": `trustedPublisher`,
+    "1.1.0": `provenance`,
+  },
+  // Provenance, then nothing, then a trusted publisher
+  "trust-provenance": {
+    "1.0.0": `provenance`,
+    "1.2.0": `trustedPublisher`,
+  },
+  // Only a prerelease has trust evidence
+  "trust-prerelease": {
+    "2.0.0-beta.1": `trustedPublisher`,
+  },
+  // A staged publish, then a trusted publisher
+  "trust-staged": {
+    "1.0.0": `stagedPublish`,
+    "1.1.0": `trustedPublisher`,
+  },
+};
+
+const getTrustEvidenceFields = (name: string, version: string) => {
+  const packageEvidence = TRUST_EVIDENCE_PACKAGES[name];
+  if (typeof packageEvidence === `undefined`)
+    return {npmUser: undefined, attestations: undefined};
+
+  const evidence = packageEvidence[version];
+
+  const maintainer = {
+    name: `maintainer`,
+    email: `maintainer@example.org`,
+  };
+
+  const trustedPublisher = {
+    name: `GitHub Actions`,
+    email: `npm-oidc-no-reply@github.com`,
+    trustedPublisher: {id: `github`, oidcConfigId: `oidc:00000000-0000-0000-0000-000000000000`},
+  };
+
+  const npmUser = evidence === `stagedPublish`
+    ? {...trustedPublisher, approver: maintainer}
+    : evidence === `trustedPublisher`
+      ? trustedPublisher
+      : maintainer;
+
+  const attestations = typeof evidence !== `undefined` ? {
+    url: `https://registry.example.org/-/npm/v1/attestations/${name}@${version}`,
+    provenance: {predicateType: `https://slsa.dev/provenance/v1`},
+  } : undefined;
+
+  return {npmUser, attestations};
 };
 
 const DEFAULT_PACKAGE_TIME = `1984-01-01T00:00:00.000Z`;
@@ -543,6 +754,8 @@ export const PYPI_AUTH_TOKEN = `pypi-secret-token`;
 type PypiFixtureRelease = {
   requiresDist?: Array<string>;
   requiresPython?: string;
+  // Extra core metadata fields (`License-Expression: MIT`, ...)
+  metadata?: Array<string>;
   files: Array<PypiFixtureDistribution>;
 };
 
@@ -819,6 +1032,21 @@ const PYPI_FIXTURES: Record<string, Record<string, PypiFixtureRelease>> = {
       }],
     },
   },
+  [`pypi-sbom-licensed`]: {
+    [`1.0.0`]: {
+      metadata: [
+        `Summary: A PyPI package with the metadata an SBOM reports`,
+        `License-Expression: BSD-3-Clause`,
+        `Project-URL: Homepage, https://example.org/pypi-sbom-licensed`,
+      ],
+      files: [{
+        filename: `pypi_sbom_licensed-1.0.0-py3-none-any.whl`,
+        packagetype: `bdist_wheel`,
+        path: `/repositories/pypi/pypi_sbom_licensed-1.0.0-py3-none-any.whl`,
+        uploadTime: `2024-01-01T00:00:00Z`,
+      }],
+    },
+  },
   [`pypi-bad-hash`]: {
     [`1.0.0`]: {
       files: [{
@@ -1021,10 +1249,28 @@ const getDistTagsKey = (registry: string | undefined, name: string) => {
   return `${registry ?? ``}:${name}`;
 };
 
+// Packuments changed through the requests `yarn npm deprecate` and `yarn npm
+// unpublish` send (`null` once the whole package has been unpublished), keyed
+// like the dist-tag overrides. Like them, they only affect the write endpoints
+// (the packument fetched with `?write=true`, the requests modifying it) and the
+// dist-tags endpoints, so that tests changing them don't affect other tests.
+const packumentOverrides = new Map<string, Record<string, any> | null>();
+
+// The tarballs deleted by `yarn npm unpublish`, keyed by registry and path
+const deletedTarballs = new Set<string>();
+
 const getDistTags = async (registry: string | undefined, name: string): Promise<Record<string, string> | null> => {
-  const override = distTagOverrides.get(getDistTagsKey(registry, name));
+  const key = getDistTagsKey(registry, name);
+
+  const override = distTagOverrides.get(key);
   if (typeof override !== `undefined`)
     return override;
+
+  const packumentOverride = packumentOverrides.get(key);
+  if (packumentOverride === null)
+    return null;
+  if (typeof packumentOverride !== `undefined`)
+    return packumentOverride[`dist-tags`] ?? {};
 
   const packageEntry = await getPackageEntry(name);
   if (!packageEntry)
@@ -1037,6 +1283,92 @@ const getDistTags = async (registry: string | undefined, name: string): Promise<
     latest: semver.maxSatisfying(versions, `*`)!,
     ...firstVersionEntry?.packageJson[`dist-tags`],
   };
+};
+
+const getPublishedVersions = async (registry: string | undefined, name: string): Promise<Array<string> | null> => {
+  const packumentOverride = packumentOverrides.get(getDistTagsKey(registry, name));
+  if (packumentOverride === null)
+    return null;
+  if (typeof packumentOverride !== `undefined`)
+    return Object.keys(packumentOverride.versions ?? {});
+
+  const packageEntry = await getPackageEntry(name);
+  if (!packageEntry)
+    return null;
+
+  return Array.from(packageEntry.keys());
+};
+
+// The manifest of a package version, as listed in its packument
+const getRegistryVersionManifest = async (name: string, version: string, packageJson: Record<string, any>) => {
+  const localName = name.replace(/^@[^/]+\//, ``);
+  const {npmUser, attestations} = getTrustEvidenceFields(name, version);
+
+  return Object.assign({}, packageJson, {
+    ...npmUser && {_npmUser: npmUser},
+    dist: {
+      shasum: await getPackageArchiveHash(name, version),
+      tarball: (localName === `unconventional-tarball` || localName === `private-unconventional-tarball`)
+        ? (await getPackageHttpArchivePath(name, version)).replace(`/-/`, `/tralala/`)
+        : await getPackageHttpArchivePath(name, version),
+      ...attestations && {attestations},
+    },
+  });
+};
+
+// Revisions follow the CouchDB format (`<number of updates>-<hash>`), and are
+// deterministic so that tests can tell which one a request was sent with
+const getPackumentRevision = (key: string, generation: number) => {
+  return `${generation}-${crypto.createHash(`md5`).update(`${key}:${generation}`).digest(`hex`)}`;
+};
+
+// The packument as stored by the registry, which is what it returns to the
+// `?write=true` requests: with its revision, and including the changes made
+// through the write and dist-tags endpoints.
+const getWritePackument = async (registry: string | undefined, name: string): Promise<Record<string, any> | null> => {
+  const key = getDistTagsKey(registry, name);
+
+  const distTags = await getDistTags(registry, name);
+  if (distTags === null)
+    return null;
+
+  const packumentOverride = packumentOverrides.get(key);
+  if (packumentOverride)
+    return {...packumentOverride, [`dist-tags`]: distTags};
+
+  const packageEntry = await getPackageEntry(name);
+  invariant(packageEntry, `This can only exist`);
+
+  const versions = Array.from(packageEntry.keys());
+
+  return {
+    _id: name,
+    _rev: getPackumentRevision(key, 1),
+    name,
+    [`dist-tags`]: distTags,
+    versions: Object.fromEntries(await Promise.all(versions.map(async version => {
+      return [version, await getRegistryVersionManifest(name, version, packageEntry.get(version)!.packageJson)];
+    }))),
+    time: {
+      created: DEFAULT_PACKAGE_TIME,
+      modified: DEFAULT_PACKAGE_TIME,
+      ...Object.fromEntries(versions.map(version => [version, DEFAULT_PACKAGE_TIME])),
+      ...RELEASE_DATE_PACKAGES[name],
+    },
+  };
+};
+
+// Stores a new revision of the packument (`null` to unpublish the package);
+// its dist-tags replace those changed through the dist-tags endpoints
+const setWritePackument = (registry: string | undefined, name: string, packument: Record<string, any> | null) => {
+  const key = getDistTagsKey(registry, name);
+
+  packumentOverrides.set(key, packument && {
+    ...packument,
+    _rev: getPackumentRevision(key, parseInt(packument._rev, 10) + 1),
+  });
+
+  distTagOverrides.delete(key);
 };
 
 const packageServerUrls: {
@@ -1123,14 +1455,7 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
               invariant(packageVersionEntry, `This can only exist`);
 
               return {
-                [version as string]: Object.assign({}, packageVersionEntry!.packageJson, {
-                  dist: {
-                    shasum: await getPackageArchiveHash(name, version),
-                    tarball: (localName === `unconventional-tarball` || localName === `private-unconventional-tarball`)
-                      ? (await getPackageHttpArchivePath(name, version)).replace(`/-/`, `/tralala/`)
-                      : await getPackageHttpArchivePath(name, version),
-                  },
-                }),
+                [version as string]: await getRegistryVersionManifest(name, version, packageVersionEntry!.packageJson),
               };
             }),
           )),
@@ -1176,14 +1501,7 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
         ? serializeJsonWithEscapedAngles
         : JSON.stringify;
 
-      const data = serialize(Object.assign({}, packageVersionEntry!.packageJson, {
-        dist: {
-          shasum: await getPackageArchiveHash(name, version),
-          tarball: (localName === `unconventional-tarball` || localName === `private-unconventional-tarball`)
-            ? (await getPackageHttpArchivePath(name, version)).replace(`/-/`, `/tralala/`)
-            : await getPackageHttpArchivePath(name, version),
-        },
-      }));
+      const data = serialize(await getRegistryVersionManifest(name, version, packageVersionEntry!.packageJson));
 
       response.writeHead(200, {[`Content-Type`]: `application/json`});
       response.end(data);
@@ -1408,7 +1726,7 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
       if (parsedRequest.type !== RequestType.Publish)
         throw new Error(`Assertion failed: Invalid request type`);
 
-      const {scope, localName} = parsedRequest;
+      const {registry, scope, localName} = parsedRequest;
       const name = scope ? `${scope}/${localName}` : localName;
 
       let rawData = ``;
@@ -1421,6 +1739,12 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
         } catch {
           return processError(response, 401, `Invalid`);
         }
+
+        // Like on the npm registry, the publish endpoint also takes updates
+        // of the packument (such as `yarn npm deprecate` sends): they come
+        // with the revision they update, and without tarballs
+        if (typeof body._rev === `string` && typeof body._attachments === `undefined`)
+          return void updatePackument(registry, name, body._rev, body, response);
 
         if (typeof body.readme !== `string` && name === `readme-required`)
           return processError(response, 400, `Missing readme`);
@@ -1579,18 +1903,13 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
           return processError(response, 400, `Invalid`);
         }
 
-        const sendJsonError = (statusCode: number, error: string) => {
-          response.writeHead(statusCode, {[`Content-Type`]: `application/json`});
-          response.end(JSON.stringify({error}));
-        };
-
         const distTags = await getDistTags(registry, name);
         if (distTags === null)
-          return sendJsonError(404, `Package not found: ${name}`);
+          return sendJsonError(response, 404, `Package not found: ${name}`);
 
-        const packageEntry = await getPackageEntry(name);
-        if (typeof version !== `string` || !packageEntry?.has(version))
-          return sendJsonError(404, `Version not found: ${name}@${version}`);
+        const publishedVersions = await getPublishedVersions(registry, name);
+        if (typeof version !== `string` || !publishedVersions?.includes(version))
+          return sendJsonError(response, 404, `Version not found: ${name}@${version}`);
 
         distTagOverrides.set(getDistTagsKey(registry, name), {...distTags, [tag]: version});
 
@@ -1622,6 +1941,111 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
 
       response.writeHead(200, {[`Content-Type`]: `application/json`});
       response.end(JSON.stringify({ok: `dist-tags updated`}));
+    },
+
+    async [RequestType.PackumentGet](parsedRequest, _, response) {
+      if (parsedRequest.type !== RequestType.PackumentGet)
+        throw new Error(`Assertion failed: Invalid request type`);
+
+      const {registry, scope, localName} = parsedRequest;
+      const name = scope ? `${scope}/${localName}` : localName;
+
+      const packument = await getWritePackument(registry, name);
+      if (packument === null) {
+        processError(response, 404, `Package not found: ${name}`);
+        return;
+      }
+
+      response.writeHead(200, {[`Content-Type`]: `application/json`});
+      response.end(JSON.stringify(packument));
+    },
+
+    async [RequestType.PackumentUpdate](parsedRequest, request, response) {
+      if (parsedRequest.type !== RequestType.PackumentUpdate)
+        throw new Error(`Assertion failed: Invalid request type`);
+
+      const {registry, scope, localName, rev} = parsedRequest;
+      const name = scope ? `${scope}/${localName}` : localName;
+
+      let rawData = ``;
+
+      request.on(`data`, chunk => rawData += chunk);
+      request.on(`end`, () => {
+        let body;
+        try {
+          body = JSON.parse(rawData);
+        } catch {
+          return sendJsonError(response, 400, `Invalid JSON`);
+        }
+
+        return void updatePackument(registry, name, rev, body, response);
+      });
+    },
+
+    async [RequestType.PackageUnpublish](parsedRequest, _, response) {
+      if (parsedRequest.type !== RequestType.PackageUnpublish)
+        throw new Error(`Assertion failed: Invalid request type`);
+
+      const {registry, scope, localName, rev} = parsedRequest;
+      const name = scope ? `${scope}/${localName}` : localName;
+
+      const packument = await getWritePackument(registry, name);
+      if (packument === null) {
+        sendJsonError(response, 404, `Package not found: ${name}`);
+        return;
+      }
+
+      if (rev !== packument._rev) {
+        sendJsonError(response, 409, `Document update conflict`);
+        return;
+      }
+
+      setWritePackument(registry, name, null);
+
+      response.writeHead(200, {[`Content-Type`]: `application/json`});
+      response.end(JSON.stringify({ok: `package unpublished`}));
+    },
+
+    async [RequestType.TarballDelete](parsedRequest, _, response) {
+      if (parsedRequest.type !== RequestType.TarballDelete)
+        throw new Error(`Assertion failed: Invalid request type`);
+
+      const {registry, scope, localName, filename, rev} = parsedRequest;
+      const name = scope ? `${scope}/${localName}` : localName;
+
+      const packument = await getWritePackument(registry, name);
+      if (packument === null) {
+        sendJsonError(response, 404, `Package not found: ${name}`);
+        return;
+      }
+
+      if (rev !== packument._rev) {
+        sendJsonError(response, 409, `Document update conflict`);
+        return;
+      }
+
+      const tarballKey = `${getDistTagsKey(registry, name)}/${filename}`;
+      const version = filename.startsWith(`${localName}-`) && filename.endsWith(`.tgz`)
+        ? filename.slice(localName.length + 1, -`.tgz`.length)
+        : null;
+
+      const packageEntry = await getPackageEntry(name);
+      if (version === null || !packageEntry?.has(version) || deletedTarballs.has(tarballKey)) {
+        sendJsonError(response, 404, `Tarball not found: ${filename}`);
+        return;
+      }
+
+      // Clients must remove the version from the packument first
+      if (Object.hasOwn(packument.versions ?? {}, version)) {
+        sendJsonError(response, 400, `The tarball of ${name}@${version} can't be deleted while this version is published`);
+        return;
+      }
+
+      deletedTarballs.add(tarballKey);
+      setWritePackument(registry, name, packument);
+
+      response.writeHead(200, {[`Content-Type`]: `application/json`});
+      response.end(JSON.stringify({ok: `tarball deleted`}));
     },
 
     async [RequestType.BulkAdvisories](parsedRequest, request, response) {
@@ -1689,7 +2113,20 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
         return;
       }
 
+      nodeDistDownloadCounts.set(parsedRequest.name, getNodeDistDownloadCount(parsedRequest.name) + 1);
+
       response.writeHead(200, {[`Content-Type`]: `application/octet-stream`});
+
+      // The Windows builds are only distributed as zip archives; they're
+      // only installed, never run, so their binary is just a placeholder
+      if (parsedRequest.zip) {
+        response.end(buildZipFromEntries([{
+          name: `${parsedRequest.name}/node.exe` as PortablePath,
+          data: Buffer.from(parsedRequest.name),
+          mode: 0o755,
+        }]));
+        return;
+      }
 
       const tar = tarStream.pack();
       tar.entry({name: `${parsedRequest.name}/bin/node`, mode: 0o755}, `#!/usr/bin/env bash\necho "${parsedRequest.name}"\n`);
@@ -1698,6 +2135,58 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
       const gzip = zlib.createGzip();
 
       stream.pipeline(tar, gzip, response, () => {});
+    },
+
+    async [RequestType.PythonLatestRelease](parsedRequest, request, response) {
+      if (parsedRequest.type !== RequestType.PythonLatestRelease)
+        throw new Error(`Assertion failed: Invalid request type`);
+
+      response.writeHead(200, {[`Content-Type`]: `application/json`});
+      response.end(JSON.stringify({
+        version: 1,
+        tag: PYTHON_LATEST_TAG,
+        release_url: `https://example.org/releases/tag/${PYTHON_LATEST_TAG}`,
+        asset_url_prefix: `https://example.org/releases/download/${PYTHON_LATEST_TAG}`,
+      }));
+    },
+
+    async [RequestType.PythonSums](parsedRequest, request, response) {
+      if (parsedRequest.type !== RequestType.PythonSums)
+        throw new Error(`Assertion failed: Invalid request type`);
+
+      const versions = PYTHON_RELEASES[parsedRequest.tag];
+      if (typeof versions === `undefined`) {
+        processError(response, 404, `Python release not found: ${parsedRequest.tag}`);
+        return;
+      }
+
+      const lines: Array<string> = [];
+
+      for (const version of versions) {
+        for (const triple of PYTHON_TRIPLES) {
+          const filename = `cpython-${version}+${parsedRequest.tag}-${triple}-install_only_stripped.tar.gz`;
+          const checksum = crypto.createHash(`sha256`).update(await getFakePythonTarball(version, triple)).digest(`hex`);
+
+          lines.push(`${checksum}  ${filename}\n`);
+        }
+      }
+
+      response.writeHead(200, {[`Content-Type`]: `text/plain`});
+      response.end(lines.join(``));
+    },
+
+    async [RequestType.PythonTarball](parsedRequest, request, response) {
+      if (parsedRequest.type !== RequestType.PythonTarball)
+        throw new Error(`Assertion failed: Invalid request type`);
+
+      const match = parsedRequest.filename.match(/^cpython-([^+]+)\+([0-9]+)-(.+)-install_only_stripped\.tar\.gz$/);
+      if (!match || match[2] !== parsedRequest.tag || !PYTHON_RELEASES[parsedRequest.tag]?.includes(match[1]!) || !PYTHON_TRIPLES.includes(match[3]!)) {
+        processError(response, 404, `Python build not found: ${parsedRequest.filename}`);
+        return;
+      }
+
+      response.writeHead(200, {[`Content-Type`]: `application/octet-stream`});
+      response.end(await getFakePythonTarball(match[1]!, match[3]!));
     },
 
     async [RequestType.OtelTraces](parsedRequest, request, response) {
@@ -1761,6 +2250,8 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
 
       const {platform, version} = parsedRequest;
 
+      const fakeYarnBin = await getFakeYarnBinary(version);
+
       response.writeHead(200, {
         [`Content-Type`]: `application/octet-stream`,
         [`Transfer-Encoding`]: `chunked`,
@@ -1779,11 +2270,6 @@ export const startPackageServer = ({type}: {type: keyof typeof packageServerUrls
       });
       tar.entry({name: `package/package.json`}, packageJson);
 
-      // Add fake yarn-bin executable
-      const fakeYarnBin = `#!/usr/bin/env bash
-echo "Fake Yarn ${version}"
-exit 0
-`;
       tar.entry({name: `package/yarn-bin`, mode: 0o755}, fakeYarnBin);
 
       tar.finalize();
@@ -1805,6 +2291,56 @@ exit 0
     sendError(res, statusCode, errorMessage);
   };
 
+  const sendJsonError = (res: ServerResponse, statusCode: number, error: string): void => {
+    res.writeHead(statusCode, {[`Content-Type`]: `application/json`});
+    res.end(JSON.stringify({error}));
+  };
+
+  // Stores a packument sent back by `yarn npm deprecate` or `yarn npm
+  // unpublish`, once checked that it only changes what the registry lets
+  // clients change: the deprecation of the versions, which versions remain
+  // (as long as their tarballs are deleted afterwards), and the dist-tags.
+  const updatePackument = async (registry: string | undefined, name: string, rev: string, body: any, response: ServerResponse) => {
+    try {
+      const packument = await getWritePackument(registry, name);
+      if (packument === null)
+        return sendJsonError(response, 404, `Package not found: ${name}`);
+
+      if (rev !== packument._rev || body._rev !== packument._rev)
+        return sendJsonError(response, 409, `Document update conflict`);
+
+      if (body.name !== name)
+        return sendJsonError(response, 400, `Unexpected package name: ${body.name}`);
+
+      const versions: Record<string, any> = {};
+
+      for (const [version, manifest] of Object.entries<any>(body.versions ?? {})) {
+        if (!Object.hasOwn(packument.versions, version))
+          return sendJsonError(response, 400, `New versions must be published with their tarball: ${name}@${version}`);
+
+        const {deprecated: _currentDeprecated, ...current} = packument.versions[version];
+        const {deprecated, ...next} = manifest;
+
+        if (!isDeepStrictEqual(next, current))
+          return sendJsonError(response, 400, `Published versions can't be modified: ${name}@${version}`);
+
+        // Like on the npm registry, an empty message removes the deprecation
+        versions[version] = deprecated ? manifest : next;
+      }
+
+      for (const [tag, version] of Object.entries<any>(body[`dist-tags`] ?? {}))
+        if (!Object.hasOwn(versions, version))
+          return sendJsonError(response, 400, `The ${tag} tag points to a version that isn't published: ${name}@${version}`);
+
+      setWritePackument(registry, name, {...body, versions});
+
+      response.writeHead(201, {[`Content-Type`]: `application/json`});
+      return response.end(JSON.stringify({ok: `packument updated`}));
+    } catch (error: any) {
+      return processError(response, 500, error.stack);
+    }
+  };
+
   const parseRequest = (url: string, method: string): Request | null => {
     let match: RegExpMatchArray | null;
 
@@ -1819,12 +2355,28 @@ exit 0
         type: RequestType.NodeDistIndex,
         unofficial: match[1] === `unofficial`,
       };
-    } else if ((match = url.match(/^\/node\/(dist|unofficial)\/v([0-9]+\.[0-9]+\.[0-9]+)\/(node-v(\2)-[a-z0-9-]+)\.tar\.gz$/))) {
+    } else if ((match = url.match(/^\/node\/(dist|unofficial)\/v([0-9]+\.[0-9]+\.[0-9]+)\/(node-v(\2)-[a-z0-9-]+)\.(tar\.gz|zip)$/))) {
       return {
         type: RequestType.NodeDistTarball,
         name: match[3]!,
         version: match[2]!,
         unofficial: match[1] === `unofficial`,
+        zip: match[5] === `zip`,
+      };
+    } else if (url === `/python/latest-release.json`) {
+      return {
+        type: RequestType.PythonLatestRelease,
+      };
+    } else if ((match = url.match(/^\/python\/download\/([0-9]+)\/SHA256SUMS$/))) {
+      return {
+        type: RequestType.PythonSums,
+        tag: match[1]!,
+      };
+    } else if ((match = url.match(/^\/python\/download\/([0-9]+)\/(cpython-[^/]+\.tar\.gz)$/))) {
+      return {
+        type: RequestType.PythonTarball,
+        tag: match[1]!,
+        filename: match[2]!,
       };
     } else if (url === `/v1/traces`) {
       return {
@@ -1941,6 +2493,36 @@ exit 0
           localName: localName!,
           tag: decodeURIComponent(tag),
         };
+      } else if ((match = url.match(/^\/(?:(@[^/]+)\/)?([^@/][^/?]*)\?write=true$/)) && method === `GET`) {
+        const [, scope, localName] = match;
+
+        return {
+          ...registry,
+          type: RequestType.PackumentGet,
+          scope,
+          localName: localName!,
+        };
+      } else if ((match = url.match(/^\/(?:(@[^/]+)\/)?([^@/][^/]*)\/-rev\/([^/]+)$/)) && (method === `PUT` || method === `DELETE`)) {
+        const [, scope, localName, rev] = match;
+
+        return {
+          ...registry,
+          type: method === `PUT` ? RequestType.PackumentUpdate : RequestType.PackageUnpublish,
+          scope,
+          localName: localName!,
+          rev: decodeURIComponent(rev!),
+        };
+      } else if ((match = url.match(/^\/(?:(@[^/]+)\/)?([^@/][^/]*)\/-\/([^/]+)\/-rev\/([^/]+)$/)) && method === `DELETE`) {
+        const [, scope, localName, filename, rev] = match;
+
+        return {
+          ...registry,
+          type: RequestType.TarballDelete,
+          scope,
+          localName: localName!,
+          filename: decodeURIComponent(filename!),
+          rev: decodeURIComponent(rev!),
+        };
       } else if ((match = url.match(/^\/(?:(@[^/]+)\/)?([^@/][^/]*)$/)) && method == `PUT`) {
         const [, scope, localName] = match;
 
@@ -1998,6 +2580,10 @@ exit 0
       case RequestType.Whoami:
       case RequestType.DistTagAdd:
       case RequestType.DistTagRemove:
+      case RequestType.PackumentGet:
+      case RequestType.PackumentUpdate:
+      case RequestType.PackageUnpublish:
+      case RequestType.TarballDelete:
         return true;
 
       case RequestType.PackageInfo:
@@ -2049,7 +2635,8 @@ exit 0
 
             const skipOtp = parsedRequest.type === RequestType.StageList
               || parsedRequest.type === RequestType.StagePublish
-              || parsedRequest.type === RequestType.DistTagList;
+              || parsedRequest.type === RequestType.DistTagList
+              || parsedRequest.type === RequestType.PackumentGet;
 
             if (!skipOtp && !applyOtpValidation(req, res, user))
               return;

@@ -1,6 +1,5 @@
 import {Filename, ppath, xfs} from '@yarnpkg/fslib';
 import {parseSyml}            from '@yarnpkg/parsers';
-import {EOL}                  from 'os';
 import {tests}                from 'pkg-tests-core';
 
 // The test environment sets these settings through environment variables,
@@ -108,8 +107,8 @@ describe(`Commands`, () => {
         expect(stdout).toContain(`npmAlwaysAuth: false`);
 
         await expect(xfs.readFilePromise(ppath.join(path, Filename.rc), `utf8`)).resolves.toContain(
-          `npmScopes:${EOL}` +
-          `  yarnpkg:${EOL}` +
+          `npmScopes:\n` +
+          `  yarnpkg:\n` +
           `    npmAlwaysAuth: false`,
         );
       }),
@@ -169,6 +168,7 @@ describe(`Commands`, () => {
       [`npmMinimalAgeGate`, `1.5h`, `90m`],
       [`npmMinimalAgeGate`, `86400s`, `1d`],
       [`pypiMinimalAgeGate`, `2d`, `2d`],
+      [`npmTrustPolicyIgnoreAfter`, `1440`, `1d`],
       [`daemonDefaultWarmupPeriod`, `1500ms`, `1500ms`],
     ];
 
@@ -242,7 +242,7 @@ describe(`Commands`, () => {
         await run(`config`, `set`, `npmMinimalAgeGate`, `1d`, WITHOUT_ENV_OVERRIDES);
         await expect(readRc(path)).resolves.toEqual(`npmMinimalAgeGate: 1d\n`);
 
-        await expect(run(`add`, `release-date@1.1.1`, WITHOUT_ENV_OVERRIDES)).rejects.toThrowError(`No candidates found`);
+        await expect(run(`add`, `release-date@1.1.1`, WITHOUT_ENV_OVERRIDES)).rejects.toThrowError(`No candidates old enough for npm:1.1.1`);
 
         await run(`config`, `set`, `npmMinimalAgeGate`, `0`, WITHOUT_ENV_OVERRIDES);
         await expect(readRc(path)).resolves.toEqual(`npmMinimalAgeGate: 0s\n`);
@@ -269,7 +269,7 @@ describe(`Commands`, () => {
           `    npmMinimalAgeGate: 1d\n`,
         ].join(``));
 
-        await expect(run(`add`, `release-date@1.1.1`, WITHOUT_ENV_OVERRIDES)).rejects.toThrowError(`No candidates found`);
+        await expect(run(`add`, `release-date@1.1.1`, WITHOUT_ENV_OVERRIDES)).rejects.toThrowError(`No candidates old enough for npm:1.1.1`);
 
         await run(`add`, `release-date@^1.0.0`, WITHOUT_ENV_OVERRIDES);
         await expect(source(`require('release-date/package.json').version`, WITHOUT_ENV_OVERRIDES)).resolves.toEqual(`1.1.0`);

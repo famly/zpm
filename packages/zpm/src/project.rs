@@ -1,7 +1,7 @@
 use std::{collections::{BTreeMap, BTreeSet, HashSet}, io::ErrorKind, sync::{Arc, mpsc}, time::{Duration, UNIX_EPOCH}};
 
 use colored::Colorize;
-use globset::{GlobBuilder, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use zpm_config::{Configuration, ConfigurationContext, IslandLinker, Settings, Source};
 use zpm_macro_enum::zpm_enum;
 use zpm_parsers::JsonDocument;
@@ -11,6 +11,7 @@ use zpm_tasks::{apply_workspace_defaults, extract_workspace_defaults, parse as p
 use zpm_utils::{DataType, Glob, Hash64, Hash64Writer, IoResultExt, LastModifiedAt, Path, System, ToFileString, ToHumanString, is_terminal};
 use serde::Deserialize;
 use zpm_formats::zip::ZipSupport;
+use zpm_import::{find_foreign_lockfile, import_classic_lockfile, import_foreign_lockfile, is_classic_lockfile, ForeignLockfile, ForeignLockfileImport, ImportContext};
 
 use crate::{
     cache::{CompositeCache, DiskCache},
@@ -21,8 +22,7 @@ use crate::{
     http::HttpClient,
     http_npm,
     install::{InstallContext, InstallManager, InstallResult, InstallState},
-    lockfile::{Lockfile, LockfileMetadata, LockfileProject, from_legacy_berry_lockfile, from_pnpm_node_modules},
-    lockfile_classic::{from_classic_lockfile, is_classic_lockfile},
+    lockfile::{Lockfile, LockfileMetadata, LockfileProject, from_legacy_berry_lockfile, from_lockfile_import},
     lockfile_migration::{LockfileMigration, migrate_legacy_lockfile_settings},
     manifest::{Manifest, helpers::read_manifest_with_size},
     manifest_finder::CachedManifestFinder,
@@ -56,6 +56,84 @@ fn colorize_diff_line(line: &str) -> String {
     } else {
         line.to_string()
     }
+}
+
+/// The packages whose checksum an install would add to the lockfile, if
+/// that's the only change it would make to it. Lockfiles only record the
+/// checksums of the packages installs download, which for the packages
+/// restricted to some systems depends on `systemSet` and `systemFetch`.
+fn added_checksums_only(current_content: &[u8], lockfile: &Lockfile) -> Result<Option<Vec<Locator>>, Error> {
+    let Ok(current_text) = std::str::from_utf8(current_content) else {
+        return Ok(None);
+    };
+
+    let current_text
+        = current_text.replace("\r\n", "\n");
+
+    let Ok(current_lockfile) = JsonDocument::hydrate_from_str::<Lockfile>(&current_text) else {
+        return Ok(None);
+    };
+
+    let mut stripped_lockfile
+        = lockfile.clone();
+
+    let mut locators
+        = Vec::new();
+
+    for (locator, entry) in stripped_lockfile.entries.iter_mut() {
+        let lacked_checksum = current_lockfile.entries.get(locator)
+            .is_some_and(|current_entry| current_entry.checksum.is_none());
+
+        if lacked_checksum && entry.checksum.is_some() {
+            entry.checksum = None;
+            locators.push(locator.clone());
+        }
+    }
+
+    if locators.is_empty() {
+        return Ok(None);
+    }
+
+    let stripped_content
+        = format!("{}\n", JsonDocument::to_string_pretty(&stripped_lockfile)?);
+
+    Ok((stripped_content == current_text).then_some(locators))
+}
+
+fn describe_locators(locators: &[Locator]) -> String {
+    const MAX_LISTED: usize = 3;
+
+    let mut description = locators.iter()
+        .take(MAX_LISTED)
+        .map(|locator| locator.to_print_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    match locators.len().saturating_sub(MAX_LISTED) {
+        0 => {},
+        1 => description.push_str(", and 1 other"),
+        n => description.push_str(&format!(", and {n} others")),
+    }
+
+    description
+}
+
+fn describe_current_system() -> String {
+    let system
+        = System::current();
+
+    let fields = [
+        system.os.as_ref().map(|os| format!("os: {}", os.to_file_string())),
+        system.arch.as_ref().map(|cpu| format!("cpu: {}", cpu.to_file_string())),
+        system.libc.as_ref().map(|libc| format!("libc: {}", libc.to_file_string())),
+    ];
+
+    let fields = fields.into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    DataType::Code.colorize(&format!("{{{fields}}}"))
 }
 
 fn render_lockfile_diff(current: Option<Vec<u8>>, expected: Vec<u8>) -> Option<String> {
@@ -140,6 +218,8 @@ pub struct RunInstallOptions {
     /// isn't allowed to (immutable installs), as listed in the error the
     /// install fails with once it checked the lockfile.
     pub refused_manifest_changes: Option<String>,
+    /// The lazy packages to download even if they aren't needed yet
+    pub fetch_lazy: crate::lazy::FetchLazy,
 }
 
 /// What has to be written for the lockfile on disk to match the one an
@@ -215,6 +295,17 @@ pub struct Project {
     /// Whether an install got far enough to write the lockfile; from this
     /// point on the lockfile describes the manifests the project was loaded from.
     pub lockfile_written: bool,
+
+    /// The runtimes of the project (`.node-version`, `.python-version`)
+    pub engines: crate::engines::Engines,
+
+    /// The engines the islands declare in the folders of their workspaces,
+    /// which override those of the project in these islands (only the
+    /// islands with version files of their own are listed)
+    pub island_engines: BTreeMap<String, crate::engines::Engines>,
+
+    /// The version files whose content Yarn can't use
+    pub ignored_version_files: Vec<crate::engines::IgnoredVersionFile>,
 }
 
 impl Project {
@@ -335,9 +426,33 @@ impl Project {
         let http_client
             = HttpClient::new(&config)?;
 
+        let (engines, mut ignored_version_files)
+            = crate::engines::Engines::load(&project_cwd)?;
+
+        let mut island_engines
+            = BTreeMap::new();
+
+        for (island_id, island) in &config.settings.unstable_islands {
+            // The root folder holds the version files of the project
+            let workspace_folders = workspaces.iter()
+                .filter(|workspace| !workspace.rel_path.is_empty())
+                .filter(|workspace| island.workspaces.iter().any(|glob| glob.value.check(&workspace.name)))
+                .map(|workspace| workspace.rel_path.clone())
+                .collect::<Vec<_>>();
+
+            let (engines, ignored)
+                = crate::engines::Engines::load_island(&project_cwd, island_id, &workspace_folders)?;
+
+            ignored_version_files.extend(ignored);
+
+            if !engines.is_empty() {
+                island_engines.insert(island_id.clone(), engines);
+            }
+        }
+
         Ok(Project {
-            shell_cwd: shell_cwd.relative_to(&project_cwd),
-            package_cwd: package_cwd.relative_to(&project_cwd),
+            shell_cwd: shell_cwd.relative_to(&project_cwd)?,
+            package_cwd: package_cwd.relative_to(&project_cwd)?,
             project_cwd,
 
             config,
@@ -351,6 +466,10 @@ impl Project {
             clone_limiter,
 
             lockfile_written: false,
+
+            engines,
+            island_engines,
+            ignored_version_files,
         })
     }
 
@@ -450,14 +569,22 @@ impl Project {
             = self.lockfile_path();
 
         let mut lockfile
-            = Project::lockfile_from(&lockfile_path, &self.config)?;
+            = self.lockfile_from(&lockfile_path)?;
 
         if self.config.settings.enable_migration_mode.value {
             let source_lockfile_path
                 = self.project_cwd.with_join_str(LOCKFILE_NAME);
 
             let source_lockfile
-                = Project::lockfile_from(&source_lockfile_path, &self.config)?;
+                = self.lockfile_from(&source_lockfile_path)?;
+
+            // Only set when the source is the lockfile of another package
+            // manager; they fill the gaps of its resolutions
+            for (ident, versions) in source_lockfile.preferred_versions {
+                lockfile.preferred_versions.entry(ident)
+                    .or_default()
+                    .extend(versions);
+            }
 
             // The resolutions from the main lockfile take precedence so that
             // migrated installs follow the changes made by the other
@@ -495,15 +622,16 @@ impl Project {
         Ok(lockfile)
     }
 
-    fn lockfile_from(lockfile_path: &Path, config: &Configuration) -> Result<Lockfile, Error> {
-        if !lockfile_path.fs_exists() {
-            // Check for pnpm node_modules in the same directory
-            if let Some(project_cwd) = lockfile_path.dirname() {
-                let pnpm_dir
-                    = project_cwd.with_join_str("node_modules/.pnpm");
+    fn lockfile_from(&self, lockfile_path: &Path) -> Result<Lockfile, Error> {
+        let config
+            = &self.config;
 
-                if pnpm_dir.fs_exists() {
-                    return from_pnpm_node_modules(&project_cwd, config);
+        if !lockfile_path.fs_exists() {
+            // Projects migrating from another package manager keep the
+            // versions it locked
+            if let Some(project_cwd) = lockfile_path.dirname() {
+                if let Some((foreign_lockfile, ignored_lockfiles)) = find_foreign_lockfile(&project_cwd) {
+                    return self.lockfile_from_foreign(&project_cwd, foreign_lockfile, ignored_lockfiles);
                 }
             }
 
@@ -525,17 +653,17 @@ impl Project {
             }
 
             let import
-                = from_classic_lockfile(&src, config)?;
+                = import_classic_lockfile(&src, &|ident| http_npm::get_registry_for_ident(config, Some(ident), false))?;
 
             crate::report::if_active(|report| {
-                report.info(format!("Migrating from a Yarn Classic lockfile; {} descriptors will keep the version they were locked to", import.pinned_count));
+                report.info(format!("Migrating from a Yarn Classic lockfile; {} descriptors will keep the version they were locked to", import.pins.len()));
 
-                for warning in import.warnings {
-                    report.warn(warning);
+                for warning in &import.warnings {
+                    report.warn(warning.clone());
                 }
             });
 
-            return Ok(import.lockfile);
+            return Ok(from_lockfile_import(import));
         }
 
         if src.starts_with('#') {
@@ -547,6 +675,78 @@ impl Project {
                 .map_err(|e| Error::LockfileParseError(e))?;
 
         Ok(lockfile)
+    }
+
+    fn lockfile_from_foreign(&self, project_cwd: &Path, foreign_lockfile: &ForeignLockfile, ignored_lockfiles: Vec<&ForeignLockfile>) -> Result<Lockfile, Error> {
+        // Same as for Yarn Classic lockfiles: importing the lockfile is a
+        // modification like any other, but we prefer to explain why it
+        // happens rather than show a diff
+        if self.config.settings.enable_immutable_installs.value {
+            return Err(Error::ForeignLockfileImmutableMigration(foreign_lockfile.rel_path.to_string()));
+        }
+
+        let lockfile_name
+            = DataType::Path.colorize(foreign_lockfile.rel_path);
+        let tool_name
+            = foreign_lockfile.format.tool_name();
+
+        let src = project_cwd
+            .with_join_str(foreign_lockfile.rel_path)
+            .fs_read_text()?;
+
+        let registry_for
+            = |ident: &Ident| http_npm::get_registry_for_ident(&self.config, Some(ident), false);
+
+        let context = ImportContext::new(
+            self.workspaces.iter().map(|workspace| workspace.rel_path.to_file_string()),
+            &registry_for,
+        );
+
+        let import = match import_foreign_lockfile(foreign_lockfile, &src, &context)? {
+            ForeignLockfileImport::Imported(import) => import,
+
+            ForeignLockfileImport::Unreadable(error) => {
+                crate::report::if_active(|report| {
+                    report.warn(format!("Can't import {} ({}); the dependencies will be resolved again", lockfile_name, error));
+                });
+
+                return Ok(Lockfile::new());
+            },
+        };
+
+        crate::report::if_active(|report| {
+            let preferred_count = import.preferred_versions.values()
+                .map(|versions| versions.len())
+                .sum::<usize>();
+
+            report.info(format!(
+                "Migrating from {} ({}); {} descriptors will keep the version they were locked to, and the others will prefer the {} versions it lists",
+                tool_name,
+                lockfile_name,
+                import.pins.len(),
+                preferred_count,
+            ));
+
+            for ignored_lockfile in ignored_lockfiles {
+                report.warn(format!(
+                    "{} has been ignored, since {} takes precedence over it",
+                    DataType::Path.colorize(ignored_lockfile.rel_path),
+                    lockfile_name,
+                ));
+            }
+
+            for warning in &import.warnings {
+                report.warn(warning.clone());
+            }
+
+            report.info(format!(
+                "{} has been left untouched; delete it once the project doesn't use {} anymore",
+                lockfile_name,
+                tool_name,
+            ));
+        });
+
+        Ok(from_lockfile_import(import))
     }
 
     pub fn import_install_state(&mut self) -> Result<&mut Self, Error> {
@@ -676,7 +876,11 @@ impl Project {
                 }
 
                 return Err(match current_content {
-                    Some(_) => Error::ImmutableLockfileModification,
+                    Some(current_content) => match added_checksums_only(&current_content, lockfile)? {
+                        Some(locators) => Error::ImmutableLockfileMissingChecksums {packages: describe_locators(&locators), system: describe_current_system()},
+                        None => Error::ImmutableLockfileModification,
+                    },
+
                     None => Error::ImmutableLockfileCreation,
                 });
             }
@@ -879,48 +1083,15 @@ impl Project {
     }
 
     pub fn try_workspace_by_descriptor(&self, descriptor: &Descriptor) -> Result<Option<&Workspace>, Error> {
-        match &descriptor.range {
-            Range::WorkspaceIdent(params) => {
-                Ok(Some(self.workspace_by_ident(&params.ident)?))
-            },
+        self.workspace_set().try_by_descriptor(descriptor, self.config.settings.enable_transparent_workspaces.value, |workspace| Some(&workspace.manifest))
+    }
 
-            Range::WorkspacePath(params) => {
-                Ok(Some(self.workspace_by_rel_path(&params.path)?))
-            },
-
-            Range::WorkspaceSemver(_) => {
-                Ok(Some(self.workspace_by_ident(&descriptor.ident)?))
-            },
-
-            Range::WorkspaceMagic(_) => {
-                Ok(Some(self.workspace_by_ident(&descriptor.ident)?))
-            },
-
-            Range::RegistryTag(_) if self.config.settings.enable_transparent_workspaces.value => {
-                let workspace
-                    = self.workspaces_by_ident.get(&descriptor.ident)
-                        .map(|idx| &self.workspaces[*idx]);
-
-                Ok(workspace)
-            },
-
-            Range::RegistrySemver(params) if self.config.settings.enable_transparent_workspaces.value => {
-                let workspace
-                    = self.workspaces_by_ident.get(params.ident.as_ref().unwrap_or(&descriptor.ident))
-                        .map(|idx| &self.workspaces[*idx]);
-
-                if let Some(workspace) = workspace {
-                    if params.range.check(&workspace.manifest.remote.version.clone().unwrap_or_default()) {
-                        return Ok(Some(workspace));
-                    }
-                }
-
-                Ok(None)
-            },
-
-            _ => {
-                Ok(None)
-            },
+    /// The workspaces of the project, without anything else from it.
+    pub fn workspace_set(&self) -> WorkspaceSet<'_> {
+        WorkspaceSet {
+            workspaces: &self.workspaces,
+            by_ident: &self.workspaces_by_ident,
+            by_rel_path: &self.workspaces_by_rel_path,
         }
     }
 
@@ -1139,13 +1310,6 @@ impl Project {
         let mut used_entries
             = BTreeSet::<Locator>::new();
 
-        // The workspaces are stored in the lockfile, starting with the
-        // descriptors the install uses to reach them from the roots
-        let mut used_workspace_resolutions
-            = self.workspaces.iter()
-                .map(|workspace| (workspace.descriptor(), workspace.locator()))
-                .collect::<BTreeMap<_, _>>();
-
         let mut process_queue
             = self.workspaces.iter()
                 .map(|workspace| workspace.locator())
@@ -1161,10 +1325,21 @@ impl Project {
 
             let dependency_descriptors
                 = if let Some(workspace) = self.try_workspace_by_locator(&locator)? {
+                    // The engines of the project are dependencies of its
+                    // root workspace (unless it declares them itself)
+                    let engines = match workspace.rel_path == self.root_workspace().rel_path {
+                        true => self.engines.descriptors(),
+                        false => vec![],
+                    };
+
+                    let engines = engines.into_iter()
+                        .filter(|descriptor| workspace.manifest.iter_hard_dependencies().all(|dependency| dependency.ident != &descriptor.ident));
+
                     workspace.manifest.remote.dependencies.values()
                         .chain(workspace.manifest.remote.optional_dependencies.values())
                         .chain(workspace.manifest.dev_dependencies.values())
                         .cloned()
+                        .chain(engines)
                         .collect::<Vec<_>>()
                 } else {
                     let Some(entry) = lockfile.entries.get(&locator) else {
@@ -1191,10 +1366,6 @@ impl Project {
                 normalize_lockfile_descriptor(&mut descriptor);
 
                 if let Some(workspace) = self.try_workspace_by_descriptor(&descriptor)? {
-                    let workspace_locator
-                        = descriptor.resolve_with(WorkspaceIdentReference {ident: workspace.name.clone()}.into());
-
-                    used_workspace_resolutions.insert(descriptor, workspace_locator);
                     process_queue.push(workspace.locator());
                     continue;
                 }
@@ -1235,36 +1406,6 @@ impl Project {
             return Ok(false);
         }
 
-        let workspace_resolutions
-            = lockfile.transient_resolutions.iter()
-                .filter(|(_, locator)| locator.reference.is_workspace_reference())
-                .map(|(descriptor, locator)| (descriptor.clone(), locator.clone()))
-                .collect::<BTreeMap<_, _>>();
-
-        if workspace_resolutions != used_workspace_resolutions {
-            return Ok(false);
-        }
-
-        // The workspace entries are never used by the install, but they still
-        // have to describe the manifests as they currently are
-        let context
-            = InstallContext::default()
-                .with_project(Some(self));
-
-        for locator in used_workspace_resolutions.values().collect::<BTreeSet<_>>() {
-            let Reference::WorkspaceIdent(params) = &locator.reference else {
-                return Ok(false);
-            };
-
-            let Ok(result) = resolve_locator_ident(&context, locator, params) else {
-                return Ok(false);
-            };
-
-            if lockfile.transient_entries.get(locator).map(|entry| &entry.resolution) != Some(&result.original_resolution) {
-                return Ok(false);
-            }
-        }
-
         // If we can't compute the project section the install won't go
         // well either, but it'll be in a better position to report it.
         let resolutions
@@ -1297,6 +1438,17 @@ impl Project {
         // and a same folder can be shared between different ones (think of
         // a project mounted into an Alpine container).
         writer.update(System::current().to_file_string().as_bytes());
+
+        // The engines are declared by files rather than by the manifests, so
+        // nothing else would notice that they changed
+        let island_engines = self.island_engines.iter()
+            .flat_map(|(island_id, engines)| [(Some(island_id), &engines.node), (Some(island_id), &engines.python)]);
+
+        for (island_id, range) in [(None, &self.engines.node), (None, &self.engines.python)].into_iter().chain(island_engines) {
+            writer.update(island_id.map(|island_id| island_id.as_str()).unwrap_or_default().as_bytes());
+            writer.update(range.as_ref().map(|range| range.to_file_string()).unwrap_or_default().as_bytes());
+            writer.update(b"\0");
+        }
 
         let mut settings
             = serde_json::to_value(&self.config.settings)
@@ -1506,8 +1658,15 @@ impl Project {
         // Migrated installs also read the main lockfile, so the install must
         // be considered stale when it changes (for example after a pull)
         if self.config.settings.enable_migration_mode.value {
-            let source_changed_at
+            let mut source_changed_at
                 = Project::file_changed_at(&self.project_cwd.with_join_str(LOCKFILE_NAME))?;
+
+            // Or the lockfile of the package manager the project migrates from
+            if source_changed_at.is_none() {
+                if let Some((foreign_lockfile, _)) = find_foreign_lockfile(&self.project_cwd) {
+                    source_changed_at = Project::file_changed_at(&self.project_cwd.with_join_str(foreign_lockfile.rel_path))?;
+                }
+            }
 
             return Ok(Some(changed_at.max(source_changed_at.unwrap_or(0))));
         }
@@ -1626,11 +1785,9 @@ impl Project {
             return Ok(false);
         }
 
-        // The nm linker guarantees every workspace a node_modules
-        // folder, so a missing one means the tree was wiped and needs
-        // relinking. (Deletions *inside* a package folder are on
-        // --force, like any other manual damage.)
-        if self.config.settings.node_linker.value == zpm_config::NodeLinker::NodeModules {
+        // Both node_modules linkers create this folder for every workspace.
+        // A missing one needs relinking; damage inside it still needs --force.
+        if matches!(self.config.settings.node_linker.value, zpm_config::NodeLinker::NodeModules | zpm_config::NodeLinker::Pnpm) {
             let all_workspace_trees_present = self.workspaces.iter()
                 .all(|workspace| workspace.path.with_join_str("node_modules").fs_exists());
 
@@ -1654,6 +1811,16 @@ impl Project {
             if needs_unplugged && !self.unplugged_path().fs_exists() {
                 return Ok(false);
             }
+        }
+
+        // Lazy packages downloaded since the install (because one of their
+        // binaries got called) are now in the cache; an install links them
+        // like the other packages, which they can then be required from.
+        let lazy_packages_downloaded = install_state.lazy_locators.iter()
+            .any(|locator| crate::lazy::is_lazy_package_ready(self, locator));
+
+        if lazy_packages_downloaded {
+            return Ok(false);
         }
 
         // Transient ranges (file:, exec:, patches, portals) resolve
@@ -1685,6 +1852,114 @@ impl Project {
         Ok(install_state.locations_by_package.get(locator).cloned())
     }
 
+    /// The binaries of the engines of the project (`.node-version`,
+    /// `.python-version`). They're dependencies of the root workspace only,
+    /// but their binaries are visible from every package of the project, so
+    /// that all scripts run with the same engines.
+    pub fn engine_binaries(&self) -> Result<BTreeMap<String, (Locator, Binary)>, Error> {
+        let install_state = self.install_state.as_ref()
+            .ok_or(Error::InstallStateNotFound)?;
+
+        let root_workspace
+            = self.root_workspace();
+
+        let mut all_bins
+            = BTreeMap::new();
+
+        let engines
+            = self.engines.descriptors();
+
+        if engines.is_empty() {
+            return Ok(all_bins);
+        }
+
+        // The root workspace may not be part of the install (for example
+        // when focusing on a subset of the workspaces)
+        let Some(root_resolution) = install_state.resolution_tree.locator_resolutions.get(&root_workspace.locator()) else {
+            return Ok(all_bins);
+        };
+
+        for engine in engines {
+            // Production installs don't install the engines
+            let Some(descriptor) = root_resolution.dependencies.get(&engine.ident) else {
+                continue;
+            };
+
+            let Some(dependency_locator) = install_state.resolution_tree.descriptor_to_locator.get(descriptor) else {
+                continue;
+            };
+
+            if install_state.lazy_locators.contains(dependency_locator) {
+                all_bins.extend(self.lazy_package_binaries(dependency_locator)?.into_iter()
+                    .map(|(name, binary)| (name, (dependency_locator.clone(), binary))));
+
+                continue;
+            }
+
+            let Some(dependency_location) = install_state.locations_by_package.get(dependency_locator) else {
+                continue;
+            };
+
+            all_bins.extend(self.package_binaries_at(dependency_locator, dependency_location)?.into_iter()
+                .map(|(name, binary)| (name, (dependency_locator.clone(), binary))));
+        }
+
+        Ok(all_bins)
+    }
+
+    /// The binaries of a lazy package the install didn't download, as
+    /// listed in its resolution. Until the package is downloaded, calling
+    /// them downloads it (cf the `lazy` module).
+    pub fn lazy_package_binaries(&self, locator: &Locator) -> Result<BTreeMap<String, Binary>, Error> {
+        let install_state = self.install_state.as_ref()
+            .ok_or(Error::InstallStateNotFound)?;
+
+        let Some(resolution) = install_state.normalized_resolutions.get(locator) else {
+            return Ok(BTreeMap::new());
+        };
+
+        let location
+            = crate::lazy::lazy_package_location(self, locator)?;
+
+        let is_ready
+            = crate::lazy::is_lazy_package_ready(self, locator);
+
+        let binaries = resolution.bin.iter()
+            .map(|(name, path)| {
+                let binary = match is_ready {
+                    true => Binary::new_path(self, location.with_join(path)),
+                    false => Binary::Lazy {
+                        project_cwd: self.project_cwd.clone(),
+                        locator: locator.clone(),
+                        name: name.clone(),
+                    },
+                };
+
+                (name.clone(), binary)
+            })
+            .collect();
+
+        Ok(binaries)
+    }
+
+    /// Downloads the lazy package providing the binary, if it's lazy, and
+    /// returns the binary as it is once downloaded.
+    pub async fn ensure_binary(&self, binary: Binary) -> Result<Binary, Error> {
+        let Binary::Lazy {locator, name, ..} = &binary else {
+            return Ok(binary);
+        };
+
+        let location
+            = crate::lazy::ensure_lazy_package(self, locator).await?;
+
+        let path = self.install_state.as_ref()
+            .and_then(|install_state| install_state.normalized_resolutions.get(locator))
+            .and_then(|resolution| resolution.bin.get(name))
+            .ok_or_else(|| Error::LazyBinaryNotFound(locator.clone(), name.clone()))?;
+
+        Ok(Binary::new_path(self, location.with_join(path)))
+    }
+
     pub fn package_visible_binaries(&self, locator: &Locator) -> Result<BTreeMap<String, Binary>, Error> {
         let binaries = self.package_visible_binaries_with_providers(locator)?
             .into_iter()
@@ -1706,12 +1981,21 @@ impl Project {
         let package_location = install_state.locations_by_package.get(locator)
             .unwrap_or_else(|| panic!("Expected {} to have a package location", locator.to_print_string()));
 
+        // The engines come first, so that the binaries of the package's own
+        // dependencies take precedence over them
         let mut all_bins
-            = BTreeMap::new();
+            = self.engine_binaries()?;
 
         for (ident, descriptor) in &resolution.dependencies {
             let dependency_locator = install_state.resolution_tree.descriptor_to_locator.get(descriptor)
                 .expect("Expected resolution to be found in the resolution tree");
+
+            if install_state.lazy_locators.contains(dependency_locator) {
+                all_bins.extend(self.lazy_package_binaries(dependency_locator)?.into_iter()
+                    .map(|(name, binary)| (name, (dependency_locator.clone(), binary))));
+
+                continue;
+            }
 
             // Packages may be missing from locations_by_package when they
             // haven't been installed due to being unsupported on the current
@@ -1867,8 +2151,8 @@ impl Project {
             ..StreamReportConfig::from_config(&self.config)
         });
 
-        let systems
-            = self.config.settings.supported_systems();
+        let system_fetch
+            = crate::system_fetch::SystemFetchPolicy::from_config(&self.config);
 
         let background_writes
             = Arc::new(http_npm::BackgroundWrites::new());
@@ -1954,7 +2238,9 @@ impl Project {
                     .set_refresh_lockfile(options.refresh_lockfile)
                     .set_mode(options.mode)
                     .set_inline_builds(options.inline_builds)
-                    .with_systems(Some(&systems))
+                    .with_lazy_policy(Some(Arc::new(crate::lazy::LazyPolicy::from_project(self))))
+                    .set_fetch_lazy(options.fetch_lazy.clone())
+                    .with_system_fetch(Some(&system_fetch))
                     .with_background_writes(Some(background_writes.clone()));
 
             let roots: BTreeSet<_>
@@ -2284,6 +2570,143 @@ pub struct Workspace {
     pub last_changed_at: u128,
 }
 
+/// The workspaces of a project, and nothing more. Whoever holds this can
+/// tell which workspace a descriptor points to, but can't look at the
+/// configuration; that's what the code reconstructing past dependency trees
+/// is given, so that it can't come to depend on settings that only exist in
+/// the working tree.
+#[derive(Clone, Copy)]
+pub struct WorkspaceSet<'a> {
+    workspaces: &'a [Workspace],
+    by_ident: &'a BTreeMap<Ident, usize>,
+    by_rel_path: &'a BTreeMap<Path, usize>,
+}
+
+impl<'a> WorkspaceSet<'a> {
+    pub fn root(&self) -> &'a Workspace {
+        &self.workspaces[0]
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'a, Workspace> {
+        self.workspaces.iter()
+    }
+
+    pub fn try_by_ident(&self, ident: &Ident) -> Option<&'a Workspace> {
+        self.by_ident.get(ident)
+            .map(|idx| &self.workspaces[*idx])
+    }
+
+    fn by_ident(&self, ident: &Ident) -> Result<&'a Workspace, Error> {
+        self.try_by_ident(ident)
+            .ok_or_else(|| Error::WorkspaceNotFound(ident.clone()))
+    }
+
+    fn by_rel_path(&self, rel_path: &Path) -> Result<&'a Workspace, Error> {
+        self.by_rel_path.get(rel_path)
+            .map(|idx| &self.workspaces[*idx])
+            .ok_or_else(|| Error::WorkspacePathNotFound(rel_path.clone()))
+    }
+
+    /// Returns the workspace a descriptor resolves to, if any.
+    ///
+    /// The manifests are the ones returned by the callback, which aren't
+    /// always the ones from the working tree; `None` means that the
+    /// workspace doesn't exist as far as the caller is concerned.
+    ///
+    /// `transparent_workspaces` tells whether registry ranges can resolve
+    /// to workspaces whose version match. It's a parameter rather than
+    /// something we'd read from the configuration: the install passes the
+    /// setting, and those who work from a lockfile don't need it (a range
+    /// that went to the registry has an entry there).
+    pub fn try_by_descriptor<'m>(&self, descriptor: &Descriptor, transparent_workspaces: bool, manifest_of: impl Fn(&'a Workspace) -> Option<&'m Manifest>) -> Result<Option<&'a Workspace>, Error> {
+        let workspace = match &descriptor.range {
+            Range::WorkspaceIdent(params) => {
+                Some(self.by_ident(&params.ident)?)
+            },
+
+            Range::WorkspacePath(params) => {
+                Some(self.by_rel_path(&params.path)?)
+            },
+
+            Range::WorkspaceSemver(_) => {
+                Some(self.by_ident(&descriptor.ident)?)
+            },
+
+            Range::WorkspaceMagic(_) => {
+                Some(self.by_ident(&descriptor.ident)?)
+            },
+
+            Range::RegistryTag(_) if transparent_workspaces => {
+                self.try_by_ident(&descriptor.ident)
+            },
+
+            Range::RegistrySemver(params) if transparent_workspaces => {
+                let Some(workspace) = self.try_by_ident(params.ident.as_ref().unwrap_or(&descriptor.ident)) else {
+                    return Ok(None);
+                };
+
+                let Some(manifest) = manifest_of(workspace) else {
+                    return Ok(None);
+                };
+
+                return Ok(params.range.check(&manifest.remote.version.clone().unwrap_or_default()).then_some(workspace));
+            },
+
+            _ => {
+                None
+            },
+        };
+
+        Ok(workspace.filter(|workspace| manifest_of(workspace).is_some()))
+    }
+}
+
+/// Tells which folders are covered by the `workspaces` patterns of a
+/// workspace. The project loader goes through it to list the workspaces,
+/// and so does whoever needs to know which folders were workspaces in a
+/// past revision of the project; they can't disagree on what a pattern
+/// means.
+pub struct WorkspacePatterns {
+    positive: GlobSet,
+    negative: GlobSet,
+}
+
+impl WorkspacePatterns {
+    /// `base_path` is the folder of the workspace declaring the patterns,
+    /// relative to the project root (as are the paths later matched).
+    pub fn new(base_path: &Path, patterns: &[String]) -> Result<Self, Error> {
+        let mut positive
+            = GlobSetBuilder::new();
+        let mut negative
+            = GlobSetBuilder::new();
+
+        for pattern in patterns {
+            let (pattern, builder) = match pattern.strip_prefix('!') {
+                Some(pattern) => (pattern, &mut negative),
+                None => (pattern.as_str(), &mut positive),
+            };
+
+            let pattern_path
+                = base_path.with_join_str(pattern);
+
+            let glob = GlobBuilder::new(pattern_path.as_str())
+                .literal_separator(true)
+                .build()?;
+
+            builder.add(glob);
+        }
+
+        Ok(Self {
+            positive: positive.build()?,
+            negative: negative.build()?,
+        })
+    }
+
+    pub fn is_match(&self, rel_path: &Path) -> bool {
+        self.positive.is_match(rel_path.as_str()) && !self.negative.is_match(rel_path.as_str())
+    }
+}
+
 pub struct WorkspaceInfo {
     pub rel_path: Path,
     pub manifest: Manifest,
@@ -2421,46 +2844,8 @@ impl Workspace {
                 = HashSet::new();
 
             while let Some((base_path, current_patterns)) = workspace_queue.pop() {
-                let glob_patterns
-                    = current_patterns.into_iter()
-                        .map(|pattern| {
-                            let (pattern, is_positive)
-                                = if pattern.starts_with('!') {
-                                    (&pattern[1..], false)
-                                } else {
-                                    (pattern.as_ref(), true)
-                                };
-
-                            let pattern_path
-                                = base_path.with_join_str(pattern);
-
-                            GlobBuilder::new(pattern_path.as_str())
-                                .literal_separator(true)
-                                .build()
-                                .map(|glob| (glob, is_positive))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                let (positive_patterns, negative_patterns): (Vec<_>, Vec<_>)
-                    = glob_patterns.into_iter()
-                        .partition(|(_, is_positive)| *is_positive);
-
-                let mut positive_builder
-                    = GlobSetBuilder::new();
-                for (glob, _) in positive_patterns {
-                    positive_builder.add(glob);
-                }
-
-                let mut negative_builder
-                    = GlobSetBuilder::new();
-                for (glob, _) in negative_patterns {
-                    negative_builder.add(glob);
-                }
-
-                let positive_glob_set
-                    = positive_builder.build()?;
-                let negative_glob_set
-                    = negative_builder.build()?;
+                let workspace_patterns
+                    = WorkspacePatterns::new(&base_path, &current_patterns)?;
 
                 let workspace_paths
                     = lookup_state.cache.iter()
@@ -2472,10 +2857,7 @@ impl Workspace {
                                 = p.dirname()
                                     .expect("Expected this path to have a parent directory, since it's supposed to be the relative path to a package.json file");
 
-                            let dir_str
-                                = candidate_workspace_rel_dir.as_str();
-
-                            positive_glob_set.is_match(dir_str) && !negative_glob_set.is_match(dir_str)
+                            workspace_patterns.is_match(&candidate_workspace_rel_dir)
                         })
                         .collect::<Vec<_>>();
 

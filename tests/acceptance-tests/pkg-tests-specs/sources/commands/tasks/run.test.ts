@@ -1,8 +1,8 @@
 import {npath, ppath, xfs, PortablePath} from '@yarnpkg/fslib';
-import * as cp                           from 'child_process';
 import {delimiter}                       from 'path';
 
-import {RunFunction}                     from '../../../../pkg-tests-core/sources/utils/tests';
+import {interrupt, spawnInterruptible}   from '../../../../pkg-tests-core/sources/utils/exec';
+import {RunFunction, testIf}             from '../../../../pkg-tests-core/sources/utils/tests';
 
 function cleanupDaemon(cb: RunFunction): RunFunction {
   return async args => {
@@ -26,6 +26,47 @@ async function waitUntil(predicate: () => Promise<boolean>, timeout = 10000) {
   }
 }
 
+// Windows knows nothing about the pids Git Bash gives to its processes
+const ECHO_PID = process.platform === `win32`
+  ? `cat /proc/$$/winpid`
+  : `echo $$`;
+
+/**
+ * The shell creates the file of a redirection before the command writing into
+ * it runs, and `cat` takes a while to start on Windows; the pid is written
+ * under another name and moved in place, so that the file is complete as soon
+ * as it exists.
+ */
+const writePid = (file: string) => `${ECHO_PID} > ${file}.tmp && mv ${file}.tmp ${file}`;
+
+function isProcessAlive(pid: number) {
+  try {
+    // Sending signal 0 checks if process exists without actually sending a signal
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readPid(pidFile: PortablePath) {
+  await waitUntil(async () => (await xfs.existsPromise(pidFile)) && (await xfs.readFilePromise(pidFile, `utf8`)).trim() !== ``);
+
+  return parseInt(await xfs.readFilePromise(pidFile, `utf8`), 10);
+}
+
+/**
+ * A program that writes its pid into the file it's given, then stays around
+ * for a minute. Unlike the shell, it reports a pid the system knows about on
+ * every platform.
+ */
+async function writeLingerScript(path: PortablePath) {
+  await xfs.writeFilePromise(ppath.join(path, `linger.js`), [
+    `require('fs').writeFileSync(process.argv[2], String(process.pid));`,
+    `setTimeout(() => {}, 60000);`,
+  ].join(`\n`));
+}
+
 const getYarnBinBinaryPath = () =>
   process.env.TEST_BINARY
     ?? require.resolve(`${__dirname}/../../../../../../target/release/yarn-bin${process.platform === `win32` ? `.exe` : ``}`);
@@ -40,7 +81,7 @@ function spawnYarnBin(testPath: PortablePath, args: Array<string>, env: Record<s
   const nativePath = npath.fromPortablePath(testPath);
   const yarnBin    = getYarnBinBinaryPath();
 
-  const child = cp.spawn(yarnBin, args, {
+  const child = spawnInterruptible(yarnBin, args, {
     cwd: nativePath,
     env: {
       HOME: npath.dirname(nativePath),
@@ -94,39 +135,49 @@ describe(`Commands`, () => {
       }),
     );
 
-    for (const {scenario, script, message} of [
+    // The launcher is a shell script on POSIX systems and a batch file on
+    // Windows, where shell scripts can't be spawned as programs
+    for (const {scenario, script, batch, message} of [
       {
         scenario: `when the launcher prints a URL but exits with an error`,
         script: `echo ws://127.0.0.1:1\nexit 42`,
+        batch: `echo ws://127.0.0.1:1\r\nexit 42`,
         message: `Failed to start daemon: ws://127.0.0.1:1`,
       },
       {
         scenario: `when the launcher exits silently with an error`,
         script: `exit 42`,
-        message: `Failed to start daemon: exit status: 42`,
+        batch: `exit 42`,
+        message: `Failed to start daemon: ${process.platform === `win32` ? `exit code` : `exit status`}: 42`,
       },
       {
         scenario: `when the launcher reports an error on stderr`,
         script: `echo "Error: launcher failed" >&2\nexit 42`,
+        batch: `>&2 echo Error: launcher failed\r\nexit 42`,
         message: `Failed to start daemon: launcher failed`,
       },
       {
         scenario: `when the launcher reports multiple lines on both streams`,
         script: `echo "Error: launcher failed"\necho "stdout details"\necho "stderr details" >&2\nexit 42`,
+        batch: `echo Error: launcher failed\r\necho stdout details\r\n>&2 echo stderr details\r\nexit 42`,
         message: `Failed to start daemon: launcher failed\nstdout details\nstderr details`,
       },
       {
         scenario: `when the launcher is terminated by a signal`,
         script: `kill -TERM $$`,
+        // Windows processes aren't terminated by signals
+        batch: undefined,
         message: `Failed to start daemon: signal: 15`,
       },
       {
         scenario: `when the launcher succeeds without printing a URL`,
         script: `exit 0`,
+        batch: `exit 0`,
         message: `Daemon closed without printing URL`,
       },
     ]) {
-      test(
+      testIf(
+        process.platform !== `win32` || typeof batch !== `undefined`,
         `it should report daemon startup failure ${scenario}`,
         makeTemporaryEnv({
           name: `test-package`,
@@ -136,8 +187,8 @@ describe(`Commands`, () => {
             `  echo "building"`,
           ].join(`\n`));
 
-          const launcherPath = ppath.join(path, `launcher`);
-          await xfs.writeFilePromise(launcherPath, `#!/bin/sh\n${script}\n`);
+          const launcherPath = ppath.join(path, process.platform === `win32` ? `launcher.cmd` : `launcher`);
+          await xfs.writeFilePromise(launcherPath, process.platform === `win32` ? `@echo off\r\n${batch}\r\n` : `#!/bin/sh\n${script}\n`);
           await xfs.chmodPromise(launcherPath, 0o755);
 
           await expect(run(`tasks`, `run`, `build`, {
@@ -150,7 +201,8 @@ describe(`Commands`, () => {
       );
     }
 
-    test(
+    testIf(
+      `executableShellScripts`,
       `it should time out and terminate a daemon launcher that hangs after printing a URL`,
       makeTemporaryEnv({
         name: `test-package`,
@@ -807,16 +859,16 @@ describe(`Commands`, () => {
       }),
     );
 
-    describe(`@long-lived tasks`, () => {
+    describe(`@persistent tasks`, () => {
       test(
         `it should unblock dependents after warm-up period`,
         makeTemporaryEnv({
           name: `test-package`,
         }, async ({path, run, runSwitch}) => {
-          // Create a long-lived task (simulates a dev server) and a dependent task
+          // Create a persistent task (simulates a dev server) and a dependent task
           // The dependent should start after the warm-up period, not wait for server to exit
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  echo "server-started"`,
             `  sleep 5`,
@@ -842,16 +894,16 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should attach to existing long-lived task on second invocation`,
+        `it should attach to existing persistent task on second invocation`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
-          // Create a long-lived task that writes to a file on each start
+          // Create a persistent task that writes to a file on each start
           const counterFile = ppath.join(path, `server-starts`);
           await xfs.writeFilePromise(counterFile, `0`);
 
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  count=$(cat server-starts)`,
             `  count=$((count + 1))`,
@@ -884,14 +936,14 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should allow stopping a long-lived task`,
+        `it should allow stopping a persistent task`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
           const pidFile = ppath.join(path, `server.pid`);
 
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  echo $$ > server.pid`,
             `  echo "server-running"`,
@@ -927,7 +979,7 @@ describe(`Commands`, () => {
           const markerFile = ppath.join(path, `still-running`);
 
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  echo "server-started"`,
             `  sleep 0.6`,
@@ -956,12 +1008,12 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should use fixed context ID for long-lived tasks`,
+        `it should use fixed context ID for persistent tasks`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  echo "server running"`,
             `  sleep 5`,
@@ -973,12 +1025,12 @@ describe(`Commands`, () => {
           const serverPromise = runSwitch(`tasks`, `run`, `server`).catch(() => {});
           await new Promise(resolve => setTimeout(resolve, 700));
 
-          // Verify via task history that the server uses the fixed long-lived context ID
+          // Verify via task history that the server uses the fixed persistent context ID
           const {stdout: historyStdout} = await runSwitch(`tasks`, `history`, `--json`);
           const historyEvents = historyStdout.trim().split(`\n`).filter(Boolean).map((line: string) => JSON.parse(line));
 
-          const longLivedContextId = `4d84fea4-e0d4-4df6-8190-f312b86968b3`;
-          const expectedTaskId = `test-package:server@${longLivedContextId}`;
+          const persistentContextId = `4d84fea4-e0d4-4df6-8190-f312b86968b3`;
+          const expectedTaskId = `test-package:server@${persistentContextId}`;
 
           expect(historyEvents).toEqual([
             {date: expect.any(Number), contextualTaskId: expectedTaskId, state: {type: `scheduled`}},
@@ -992,14 +1044,14 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should use daemon (not standalone) for long-lived tasks via yarn run`,
+        `it should use daemon (not standalone) for persistent tasks via yarn run`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
           // This test verifies that `yarn run <task>` (the implicit path through
           // TaskRunSilentDependencies::new) uses the Switch daemon rather than
           // spawning an ephemeral standalone daemon. If standalone mode is
-          // incorrectly used, the long-lived task dies when the first command
+          // incorrectly used, the persistent task dies when the first command
           // exits, so the second invocation would start a new process instead
           // of attaching to the existing one.
 
@@ -1007,7 +1059,7 @@ describe(`Commands`, () => {
           await xfs.writeFilePromise(counterFile, `0`);
 
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  count=$(cat server-starts)`,
             `  count=$((count + 1))`,
@@ -1027,7 +1079,7 @@ describe(`Commands`, () => {
           await new Promise(resolve => setTimeout(resolve, 1000));
 
           // Second invocation via `yarn run` should attach to the same
-          // daemon-managed long-lived task, not start a new one.
+          // daemon-managed persistent task, not start a new one.
           const server2 = runSwitch(`run`, `server`).catch(() => {});
 
           await new Promise(resolve => setTimeout(resolve, 500));
@@ -1045,20 +1097,20 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should not double-spawn a long-lived dependency resolved transitively`,
+        `it should not double-spawn a persistent dependency resolved transitively`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
-          // Regression test: when task A depends on long-lived task B, pushing
+          // Regression test: when task A depends on persistent task B, pushing
           // only A should not spawn two instances of B. Previously, add_task
           // would prepare B under A's context (B@<ctx>) in addition to the
-          // long-lived context (B@__long_lived__), causing process_ready_tasks
+          // persistent context (B@__persistent__), causing process_ready_tasks
           // to spawn both.
           const counterFile = ppath.join(path, `server-starts`);
           await xfs.writeFilePromise(counterFile, `0`);
 
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  count=$(cat server-starts)`,
             `  count=$((count + 1))`,
@@ -1073,7 +1125,7 @@ describe(`Commands`, () => {
           await run(`install`);
 
           // Push only "client" - server is pulled in as a transitive dependency.
-          // It should start exactly once under the long-lived context.
+          // It should start exactly once under the persistent context.
           const clientResult = await runSwitch(`tasks`, `run`, `client`);
 
           // Wait a bit to let any duplicate spawn settle
@@ -1090,14 +1142,14 @@ describe(`Commands`, () => {
       );
 
       describe(`as dependencies`, () => {
-        const longLivedContextId = `4d84fea4-e0d4-4df6-8190-f312b86968b3`;
+        const persistentContextId = `4d84fea4-e0d4-4df6-8190-f312b86968b3`;
 
         const readLines = async (path: PortablePath, name: string) => {
           const content = await xfs.readFilePromise(ppath.join(path, name as PortablePath), `utf8`).catch(() => ``);
           return content.split(`\n`).filter(Boolean);
         };
 
-        const listLongLived = async (runSwitch: any) => {
+        const listPersistent = async (runSwitch: any) => {
           const {stdout} = await runSwitch(`tasks`, `--json`);
           return stdout.trim().split(`\n`).filter(Boolean).map((line: string) => JSON.parse(line).taskName).sort();
         };
@@ -1113,10 +1165,10 @@ describe(`Commands`, () => {
 
         // The server counts how many times it was started
         const serverTaskfile = [
-          `@long-lived`,
+          `@persistent`,
           `server:`,
           `  echo started >> server-starts`,
-          `  echo $$ > server.pid`,
+          `  ${writePid(`server.pid`)}`,
           `  sleep 60`,
           ``,
           `client: server`,
@@ -1128,7 +1180,7 @@ describe(`Commands`, () => {
         };
 
         test(
-          `it should register a long-lived task started as a dependency, and let it be stopped`,
+          `it should register a persistent task started as a dependency, and let it be stopped`,
           makeTemporaryEnv({
             name: `test-package`,
           }, cleanupDaemon(async ({path, run, runSwitch}) => {
@@ -1140,7 +1192,7 @@ describe(`Commands`, () => {
 
             // The server outlives the run that needed it, as the shared
             // instance of the project
-            expect(await listLongLived(runSwitch)).toEqual([`server`]);
+            expect(await listPersistent(runSwitch)).toEqual([`server`]);
 
             const {stdout: historyStdout} = await runSwitch(`tasks`, `history`, `--json`);
             const scheduled = historyStdout.trim().split(`\n`).filter(Boolean)
@@ -1148,7 +1200,7 @@ describe(`Commands`, () => {
               .filter((event: any) => event.state.type === `scheduled`)
               .map((event: any) => event.contextualTaskId);
 
-            expect(scheduled).toContain(`test-package:server@${longLivedContextId}`);
+            expect(scheduled).toContain(`test-package:server@${persistentContextId}`);
             expect(scheduled.filter((id: string) => id.startsWith(`test-package:server@`))).toHaveLength(1);
 
             const pid = await readServerPid(path);
@@ -1160,12 +1212,12 @@ describe(`Commands`, () => {
 
             await waitUntil(async () => !isAlive(pid));
             expect(isAlive(pid)).toBe(false);
-            expect(await listLongLived(runSwitch)).toEqual([]);
+            expect(await listPersistent(runSwitch)).toEqual([]);
           })),
         );
 
         test(
-          `it should share a long-lived dependency between the runs that need it`,
+          `it should share a persistent dependency between the runs that need it`,
           makeTemporaryEnv({
             name: `test-package`,
           }, cleanupDaemon(async ({path, run, runSwitch}) => {
@@ -1178,25 +1230,25 @@ describe(`Commands`, () => {
             }
 
             expect(await readLines(path, `server-starts`)).toHaveLength(1);
-            expect(await listLongLived(runSwitch)).toEqual([`server`]);
+            expect(await listPersistent(runSwitch)).toEqual([`server`]);
 
             // Once stopped, the next run that needs it starts it again
             const pid = await readServerPid(path);
             await runSwitch(`tasks`, `stop`, `server`);
-            await waitUntil(async () => !isAlive(pid) && (await listLongLived(runSwitch)).length === 0);
+            await waitUntil(async () => !isAlive(pid) && (await listPersistent(runSwitch)).length === 0);
 
             const {stdout} = await runSwitch(`tasks`, `run`, `--no-standalone`, `client`);
             expect(stdout).toContain(`client-done`);
 
             expect(await readLines(path, `server-starts`)).toHaveLength(2);
-            expect(await listLongLived(runSwitch)).toEqual([`server`]);
+            expect(await listPersistent(runSwitch)).toEqual([`server`]);
 
             await runSwitch(`tasks`, `stop`, `server`).catch(() => {});
           })),
         );
 
         test(
-          `it should use the long-lived task that is already running rather than start another one`,
+          `it should use the persistent task that is already running rather than start another one`,
           makeTemporaryEnv({
             name: `test-package`,
           }, cleanupDaemon(async ({path, run, runSwitch}) => {
@@ -1210,14 +1262,14 @@ describe(`Commands`, () => {
             expect(stdout).toContain(`client-done`);
 
             expect(await readLines(path, `server-starts`)).toHaveLength(1);
-            expect(await listLongLived(runSwitch)).toEqual([`server`]);
+            expect(await listPersistent(runSwitch)).toEqual([`server`]);
 
             await runSwitch(`tasks`, `stop`, `server`).catch(() => {});
           })),
         );
 
         test(
-          `it should run what a long-lived dependency needs when starting it, not when it's already up`,
+          `it should run what a persistent dependency needs when starting it, not when it's already up`,
           makeTemporaryEnv({
             name: `test-package`,
           }, cleanupDaemon(async ({path, run, runSwitch}) => {
@@ -1225,7 +1277,7 @@ describe(`Commands`, () => {
               `build:`,
               `  echo build >> log`,
               ``,
-              `@long-lived`,
+              `@persistent`,
               `server: build`,
               `  echo server >> log`,
               `  sleep 60`,
@@ -1246,7 +1298,7 @@ describe(`Commands`, () => {
         );
 
         test(
-          `it should start a long-lived dependency after the dependencies listed before it`,
+          `it should start a persistent dependency after the dependencies listed before it`,
           makeTemporaryEnv({
             name: `test-package`,
           }, cleanupDaemon(async ({path, run, runSwitch}) => {
@@ -1255,7 +1307,7 @@ describe(`Commands`, () => {
               `  sleep 0.5`,
               `  echo prepare >> log`,
               ``,
-              `@long-lived`,
+              `@persistent`,
               `server:`,
               `  echo server >> log`,
               `  sleep 60`,
@@ -1278,17 +1330,17 @@ describe(`Commands`, () => {
         );
 
         test(
-          `it should register the long-lived tasks a long-lived dependency itself depends on`,
+          `it should register the persistent tasks a persistent dependency itself depends on`,
           makeTemporaryEnv({
             name: `test-package`,
           }, cleanupDaemon(async ({path, run, runSwitch}) => {
             await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-              `@long-lived`,
+              `@persistent`,
               `database:`,
               `  echo database >> log`,
               `  sleep 60`,
               ``,
-              `@long-lived`,
+              `@persistent`,
               `server: database`,
               `  echo server >> log`,
               `  sleep 60`,
@@ -1303,31 +1355,31 @@ describe(`Commands`, () => {
             await runSwitch(`tasks`, `run`, `--no-standalone`, `client`);
 
             expect(await readLines(path, `log`)).toEqual([`database`, `server`, `client`, `client`]);
-            expect(await listLongLived(runSwitch)).toEqual([`database`, `server`]);
+            expect(await listPersistent(runSwitch)).toEqual([`database`, `server`]);
 
             // Each of them is a task of its own: stopping one leaves the other
             await runSwitch(`tasks`, `stop`, `server`);
-            await waitUntil(async () => (await listLongLived(runSwitch)).length === 1);
+            await waitUntil(async () => (await listPersistent(runSwitch)).length === 1);
 
-            expect(await listLongLived(runSwitch)).toEqual([`database`]);
+            expect(await listPersistent(runSwitch)).toEqual([`database`]);
 
             await runSwitch(`tasks`, `stop`, `database`).catch(() => {});
           })),
         );
 
         test(
-          `it should leave a long-lived dependency running when the run that started it is interrupted`,
+          `it should leave a persistent dependency running when the run that started it is interrupted`,
           makeTemporaryEnv({
             name: `test-package`,
           }, cleanupDaemon(async ({path, run, runSwitch}) => {
             await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-              `@long-lived`,
+              `@persistent`,
               `server:`,
-              `  echo $$ > server.pid`,
+              `  ${writePid(`server.pid`)}`,
               `  sleep 60`,
               ``,
               `client: server`,
-              `  echo $$ > client.pid`,
+              `  ${writePid(`client.pid`)}`,
               `  sleep 30`,
             ].join(`\n`));
 
@@ -1344,7 +1396,7 @@ describe(`Commands`, () => {
             const serverPid = await readServerPid(path);
             const clientPid = parseInt(await xfs.readFilePromise(ppath.join(path, `client.pid`), `utf8`), 10);
 
-            child.kill(`SIGINT`);
+            await interrupt(child);
             expect((await closed).code).toBe(130);
 
             // The run and its own tasks are cancelled; the server is shared
@@ -1353,7 +1405,7 @@ describe(`Commands`, () => {
             expect(isAlive(clientPid)).toBe(false);
 
             expect(isAlive(serverPid)).toBe(true);
-            expect(await listLongLived(runSwitch)).toEqual([`server`]);
+            expect(await listPersistent(runSwitch)).toEqual([`server`]);
 
             await runSwitch(`tasks`, `stop`, `server`);
             await waitUntil(async () => !isAlive(serverPid));
@@ -1364,21 +1416,21 @@ describe(`Commands`, () => {
       });
 
       test(
-        `it should allow re-running a long-lived task after stopping it`,
+        `it should allow re-running a persistent task after stopping it`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
-          // Regression test for stop_long_lived double-cleanup: stop_long_lived
+          // Regression test for stop_persistent double-cleanup: stop_persistent
           // calls close_task (evicting output, removing registries) before the
           // process has actually exited. When the process later exits,
           // task_script_finished runs close_task a second time. This could
-          // corrupt state such that re-starting the same long-lived task fails
+          // corrupt state such that re-starting the same persistent task fails
           // or produces ghost entries.
           const counterFile = ppath.join(path, `server-starts`);
           await xfs.writeFilePromise(counterFile, `0`);
 
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  count=$(cat server-starts)`,
             `  count=$((count + 1))`,
@@ -1418,15 +1470,15 @@ describe(`Commands`, () => {
             expect.objectContaining({contextualTaskId: expect.stringContaining(`server`), state: expect.objectContaining({type: `failed`})}),
           ]);
 
-          // Re-start the same long-lived task — should work cleanly.
-          // If stop_long_lived corrupted state (double close_task eviction,
-          // stale graph entries under LONG_LIVED_CONTEXT_ID), this second
+          // Re-start the same persistent task — should work cleanly.
+          // If stop_persistent corrupted state (double close_task eviction,
+          // stale graph entries under PERSISTENT_CONTEXT_ID), this second
           // run will either fail silently or not actually start a new process.
           const run2 = runSwitch(`tasks`, `run`, `server`).catch(() => {});
 
           // Verify server was started a second time (count == 2).
-          // If stop_long_lived left the task in a terminal state in the graph
-          // under LONG_LIVED_CONTEXT_ID, add_task cannot re-add it and the
+          // If stop_persistent left the task in a terminal state in the graph
+          // under PERSISTENT_CONTEXT_ID, add_task cannot re-add it and the
           // second invocation silently fails — counter stays at 1.
           let startCount = ``;
           await waitUntil(async () => {
@@ -1442,13 +1494,13 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should fail dependents if long-lived task fails before warm-up`,
+        `it should fail dependents if persistent task fails before warm-up`,
         makeTemporaryEnv({
           name: `test-package`,
         }, async ({path, run, runSwitch}) => {
-          // Create a long-lived task that exits immediately (before warm-up period)
+          // Create a persistent task that exits immediately (before warm-up period)
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  echo "server-failed"`,
             `  exit 1`,
@@ -1463,6 +1515,66 @@ describe(`Commands`, () => {
           await expect(runSwitch(`tasks`, `run`, `--standalone`, `client`)).rejects.toMatchObject({
             code: 1,
           });
+        }),
+      );
+
+      test(
+        `it should refuse to run the tasks annotated with @long-lived, its former name`,
+        makeTemporaryEnv({
+          name: `test-package`,
+        }, cleanupDaemon(async ({path, run, runSwitch}) => {
+          await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
+            `@long-lived`,
+            `server:`,
+            `  echo started > started.txt`,
+            ``,
+            `client: server`,
+            `  echo client > client.txt`,
+          ].join(`\n`));
+
+          await run(`install`);
+
+          const message = `Task 'test-package:server' is annotated with '@long-lived', which has been renamed to '@persistent'`;
+
+          // Ignoring the attribute would run the task as a regular one, which
+          // isn't what the taskfile asks for
+          for (const args of [[`--standalone`, `server`], [`--standalone`, `client`], [`--no-standalone`, `server`]]) {
+            await expect(runSwitch(`tasks`, `run`, ...args)).rejects.toMatchObject({
+              code: 1,
+              stdout: expect.stringContaining(message),
+            });
+          }
+
+          // Running it as a script goes through the same checks
+          await expect(run(`server`)).rejects.toMatchObject({
+            code: 1,
+            stdout: expect.stringContaining(message),
+          });
+
+          expect(xfs.existsSync(ppath.join(path, `started.txt`))).toBe(false);
+          expect(xfs.existsSync(ppath.join(path, `client.txt`))).toBe(false);
+        })),
+      );
+
+      test(
+        `it should refuse to run the tasks annotated with an unknown attribute`,
+        makeTemporaryEnv({
+          name: `test-package`,
+        }, async ({path, run, runSwitch}) => {
+          await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
+            `@persistant`,
+            `server:`,
+            `  echo started > started.txt`,
+          ].join(`\n`));
+
+          await run(`install`);
+
+          await expect(runSwitch(`tasks`, `run`, `--standalone`, `server`)).rejects.toMatchObject({
+            code: 1,
+            stdout: expect.stringContaining(`Task 'test-package:server' is annotated with '@persistant', which isn't a known attribute (expected '@defaultTask' or '@persistent')`),
+          });
+
+          expect(xfs.existsSync(ppath.join(path, `started.txt`))).toBe(false);
         }),
       );
     });
@@ -1483,7 +1595,7 @@ describe(`Commands`, () => {
           await runSwitch(`switch`, `daemon`, `--open`);
           await new Promise(resolve => setTimeout(resolve, 200));
 
-          // Try to stop a task that doesn't exist as long-lived
+          // Try to stop a task that doesn't exist as persistent
           await expect(runSwitch(`tasks`, `stop`, `nonexistent`)).rejects.toMatchObject({
             code: 1,
           });
@@ -1521,7 +1633,7 @@ describe(`Commands`, () => {
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  echo "server-started"`,
             `  sleep 5`,
@@ -1952,17 +2064,17 @@ describe(`Commands`, () => {
 
     describe(`concurrent operations`, () => {
       test(
-        `it should handle concurrent requests for same long-lived task`,
+        `it should handle concurrent requests for same persistent task`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
           // This tests the race condition fix - multiple concurrent requests
-          // for the same long-lived task should not start multiple instances
+          // for the same persistent task should not start multiple instances
           const counterFile = ppath.join(path, `start-counter`);
           await xfs.writeFilePromise(counterFile, `0`);
 
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  count=$(cat start-counter)`,
             `  count=$((count + 1))`,
@@ -1979,7 +2091,7 @@ describe(`Commands`, () => {
           // Add a small delay to ensure daemon is fully ready
           await new Promise(resolve => setTimeout(resolve, 200));
 
-          // Fire 3 concurrent requests for the same long-lived task
+          // Fire 3 concurrent requests for the same persistent task
           const promises = [
             runSwitch(`tasks`, `run`, `server`).catch(() => {}),
             runSwitch(`tasks`, `run`, `server`).catch(() => {}),
@@ -2303,6 +2415,7 @@ describe(`Commands`, () => {
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
             `slow-dep:`,
             `  echo "slow-dep-started"`,
+            `  touch slow-dep.started`,
             `  sleep 5`,
             ``,
             `no-script-target: slow-dep`,
@@ -2318,11 +2431,11 @@ describe(`Commands`, () => {
             [`YARN_DAEMON_SERVER`]: daemon.stdout.trim(),
           });
 
-          // Wait for slow-dep to actually start running, with diagnostic info on timeout
-          await new Promise(resolve => setTimeout(resolve, 500));
+          // Wait for slow-dep to actually start running
+          await waitUntil(() => xfs.existsPromise(ppath.join(path, `slow-dep.started`)));
 
           // Send SIGINT → triggers cancel_context in the daemon
-          child.kill(`SIGINT`);
+          await interrupt(child);
 
           const result = await closed;
 
@@ -2355,6 +2468,7 @@ describe(`Commands`, () => {
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
             `slow-leaf:`,
             `  echo "slow-leaf-started"`,
+            `  touch slow-leaf.started`,
             `  sleep 5`,
             ``,
             `mid-aggregator: slow-leaf`,
@@ -2372,9 +2486,10 @@ describe(`Commands`, () => {
             [`YARN_DAEMON_SERVER`]: daemon.stdout.trim(),
           });
 
-          await new Promise(resolve => setTimeout(resolve, 500));
+          // Wait for slow-leaf to actually start running
+          await waitUntil(() => xfs.existsPromise(ppath.join(path, `slow-leaf.started`)));
 
-          child.kill(`SIGINT`);
+          await interrupt(child);
           const result = await closed;
 
           expect(result.code).toBe(130);
@@ -2406,6 +2521,7 @@ describe(`Commands`, () => {
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
             `slow-base:`,
             `  echo "slow-base-started"`,
+            `  touch slow-base.started`,
             `  sleep 5`,
             ``,
             `scripted-target: slow-base`,
@@ -2424,9 +2540,10 @@ describe(`Commands`, () => {
             [`YARN_DAEMON_SERVER`]: daemon.stdout.trim(),
           });
 
-          await new Promise(resolve => setTimeout(resolve, 500));
+          // Wait for slow-base to actually start running
+          await waitUntil(() => xfs.existsPromise(ppath.join(path, `slow-base.started`)));
 
-          child.kill(`SIGINT`);
+          await interrupt(child);
           const result = await closed;
 
           expect(result.code).toBe(130);
@@ -2463,6 +2580,7 @@ describe(`Commands`, () => {
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
             `slow-dep:`,
             `  echo "slow-dep-started"`,
+            `  touch slow-dep.started`,
             `  sleep 5`,
             ``,
             `target: slow-dep`,
@@ -2474,7 +2592,7 @@ describe(`Commands`, () => {
           const taskPromise = runSwitch(`tasks`, `run`, `--json`, `target`).catch(e => e);
 
           // Wait for slow-dep to start
-          await new Promise(resolve => setTimeout(resolve, 500));
+          await waitUntil(() => xfs.existsPromise(ppath.join(path, `slow-dep.started`)));
 
           // Use task history to confirm slow-dep was started before cancellation
           const {stdout: historyBefore} = await runSwitch(`tasks`, `history`, `--json`);
@@ -2642,9 +2760,9 @@ describe(`Commands`, () => {
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
-          // Long-lived task that crashes before the warm-up period
+          // Persistent task that crashes before the warm-up period
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `crashing-server:`,
             `  echo "server starting"`,
             `  sleep 0.1`,
@@ -2659,7 +2777,7 @@ describe(`Commands`, () => {
           await runSwitch(`switch`, `daemon`, `--open`);
           await new Promise(resolve => setTimeout(resolve, 200));
 
-          // Run client which depends on the crashing long-lived server
+          // Run client which depends on the crashing persistent server
           const result = await runSwitch(`tasks`, `run`, `--json`, `client`).catch(e => e);
           const events = result.stdout.trim().split(`\n`).map((line: string) => JSON.parse(line));
 
@@ -2689,12 +2807,12 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should send warm-up-complete only once per long-lived task`,
+        `it should send warm-up-complete only once per persistent task`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  echo "server running"`,
             `  sleep 5`,
@@ -2723,8 +2841,8 @@ describe(`Commands`, () => {
           const {stdout: historyStdout} = await runSwitch(`tasks`, `history`, `--json`);
           const historyEvents = historyStdout.trim().split(`\n`).filter(Boolean).map((line: string) => JSON.parse(line));
 
-          const longLivedContextId = `4d84fea4-e0d4-4df6-8190-f312b86968b3`;
-          const expectedTaskId = `test-package:server@${longLivedContextId}`;
+          const persistentContextId = `4d84fea4-e0d4-4df6-8190-f312b86968b3`;
+          const expectedTaskId = `test-package:server@${persistentContextId}`;
 
           expect(historyEvents).toEqual([
             {date: expect.any(Number), contextualTaskId: expectedTaskId, state: {type: `scheduled`}},
@@ -2736,40 +2854,49 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should not let a stale warm-up timer mark a restarted long-lived task as live prematurely`,
+        `it should not let a stale warm-up timer mark a restarted persistent task as live prematurely`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
-          // Regression test: when a long-lived task is stopped and immediately
+          // Regression test: when a persistent task is stopped and immediately
           // restarted, the old warm-up timer (from the first run) must be
           // cancelled so it doesn't fire for the new instance. Both runs share
-          // the same ContextualTaskId because long-lived tasks use a fixed
+          // the same ContextualTaskId because persistent tasks use a fixed
           // context ID.
           //
-          // Timeline (warmup = 500ms):
-          //   t=0:     start server → timer #1 fires at t=500ms
-          //   t=100ms: stop server → timer #1 is cancelled, process exits
-          //   t=~120ms: restart server → timer #2 fires at t=~620ms
+          // Timeline (warmup = 2s):
+          //   t=0:     start server → timer #1 fires at t=2s
+          //   t=~x:    stop server once it runs → timer #1 is cancelled
+          //   t=~y:    restart server → timer #2 fires at t=y+2s
           //
-          // Without timer cancellation, timer #1 would fire at t=500ms and
+          // Without timer cancellation, timer #1 would fire at t=2s and
           // produce a duplicate "live" event for the new instance.
+          //
+          // The warm-up is longer than in the other tests, since the server
+          // has to be stopped once it runs but before it's live; how long it
+          // takes to start, and to be stopped, depends on the machine.
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
-            `  echo "server-started"`,
+            `  echo started >> server-starts`,
             `  sleep 10`,
           ].join(`\n`));
 
+          const countStarts = async () => {
+            const content = await xfs.readFilePromise(ppath.join(path, `server-starts`), `utf8`).catch(() => ``);
+            return content.split(`\n`).filter(Boolean).length;
+          };
+
           await run(`install`);
 
-          await runSwitch(`switch`, `daemon`, `--open`);
+          await runSwitch(`switch`, `daemon`, `--open`, {env: {YARN_DAEMON_DEFAULT_WARMUP_PERIOD: `2s`}});
           await new Promise(resolve => setTimeout(resolve, 200));
 
-          // Start the server (first run) → timer #1 set for now+500ms
+          // Start the server (first run) → timer #1 set for 2s after it starts
           const run1 = runSwitch(`tasks`, `run`, `server`).catch(() => {});
 
-          // Stop quickly — 100ms into the 500ms warm-up
-          await new Promise(resolve => setTimeout(resolve, 100));
+          // Stop it once it runs, during its warm-up
+          await waitUntil(async () => await countStarts() === 1);
           await runSwitch(`tasks`, `stop`, `server`);
 
           // Restart IMMEDIATELY after stop. The process exits almost instantly
@@ -2779,14 +2906,16 @@ describe(`Commands`, () => {
           // the task was stopped.
           const run2 = runSwitch(`tasks`, `run`, `server`).catch(() => {});
 
-          // Wait long enough for timer #2 to fire (500ms from restart).
-          await new Promise(resolve => setTimeout(resolve, 1500));
+          // Wait long enough for timer #2 to fire (2s from restart); timer #1
+          // would have fired before it
+          await waitUntil(async () => await countStarts() === 2);
+          await new Promise(resolve => setTimeout(resolve, 3000));
 
           const {stdout: historyStdout} = await runSwitch(`tasks`, `history`, `--json`);
           const historyEvents = historyStdout.trim().split(`\n`).filter(Boolean).map((line: string) => JSON.parse(line));
 
-          const longLivedContextId = `4d84fea4-e0d4-4df6-8190-f312b86968b3`;
-          const expectedTaskId = `test-package:server@${longLivedContextId}`;
+          const persistentContextId = `4d84fea4-e0d4-4df6-8190-f312b86968b3`;
+          const expectedTaskId = `test-package:server@${persistentContextId}`;
 
           // First run: scheduled → warm-up → failed (stopped before warm-up completes)
           // Second run: scheduled → warm-up → live (only ONE live event, stale timer was cancelled)
@@ -2802,7 +2931,7 @@ describe(`Commands`, () => {
           // Clean up
           await runSwitch(`tasks`, `stop`, `server`).catch(() => {});
         })),
-        15000,
+        30000,
       );
     });
 
@@ -2913,7 +3042,7 @@ describe(`Commands`, () => {
 
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
             `long-task:`,
-            `  echo $$ > task.pid`,
+            `  ${writePid(`task.pid`)}`,
             `  touch running`,
             `  sleep 5`,
           ].join(`\n`));
@@ -2966,7 +3095,7 @@ describe(`Commands`, () => {
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
             `stubborn-task:`,
             `  trap '' TERM`,
-            `  echo $$ > task.pid`,
+            `  ${writePid(`task.pid`)}`,
             `  touch running`,
             `  sleep 5`,
           ].join(`\n`));
@@ -3010,7 +3139,7 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should kill long-lived child processes when standalone daemon exits`,
+        `it should kill persistent child processes when standalone daemon exits`,
         makeTemporaryEnv({
           name: `test-package`,
         }, async ({path, run}) => {
@@ -3021,16 +3150,16 @@ describe(`Commands`, () => {
           // their OS child processes survived the abort. Now the Shutdown
           // command is sent, which kills all child processes.
           //
-          // Scenario: a short-lived "client" task depends on a @long-lived
+          // Scenario: a short-lived "client" task depends on a @persistent
           // "server" task. When "client" completes, the standalone binary
           // exits and drops the handle. The "server" child process must be
           // killed.
           const pidFile = ppath.join(path, `server.pid`);
 
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
-            `  echo $$ > server.pid`,
+            `  ${writePid(`server.pid`)}`,
             `  sleep 30`,
             ``,
             `client: server`,
@@ -3050,19 +3179,162 @@ describe(`Commands`, () => {
           // Read the server PID that was written before client started
           const serverPid = parseInt(await xfs.readFilePromise(pidFile, `utf8`), 10);
 
-          // Wait a moment for cleanup
-          await new Promise(resolve => setTimeout(resolve, 1000));
+          // The server process should have been killed when the handle was
+          // dropped; give it the time to exit, which a loaded machine needs
+          await waitUntil(async () => !isProcessAlive(serverPid), 5000);
 
-          // The server process should have been killed when the handle was dropped
-          let processStillRunning = false;
+          expect(isProcessAlive(serverPid)).toBe(false);
+        }),
+        15000,
+      );
+    });
+
+    describe(`process trees`, () => {
+      // The nested program is started by a shell that replaced the subshell
+      // it was spawned from. On Windows the parent of that shell is thus a
+      // process that doesn't exist anymore, which hides the program from
+      // anything that walks the process tree of the task (like `taskkill`).
+      const NESTED_TASK = [
+        `  (exec sh -c "exec node linger.js nested.pid") &`,
+        `  ${writePid(`task.pid`)}`,
+        `  sleep 30`,
+      ];
+
+      test(
+        `it should terminate everything a task spawned when the task is stopped`,
+        makeTemporaryEnv({
+          name: `test-package`,
+        }, cleanupDaemon(async ({path, run, runSwitch}) => {
+          await writeLingerScript(path);
+
+          await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
+            `@persistent`,
+            `server:`,
+            ...NESTED_TASK,
+          ].join(`\n`));
+
+          await run(`install`);
+
+          const serverPromise = runSwitch(`tasks`, `run`, `server`).catch(() => {});
+
+          const taskPid = await readPid(ppath.join(path, `task.pid`));
+          const nestedPid = await readPid(ppath.join(path, `nested.pid`));
+
+          expect(isProcessAlive(taskPid)).toBe(true);
+          expect(isProcessAlive(nestedPid)).toBe(true);
+
+          await runSwitch(`tasks`, `stop`, `server`);
+          await serverPromise;
+
+          await waitUntil(async () => !isProcessAlive(taskPid) && !isProcessAlive(nestedPid));
+
+          expect(isProcessAlive(taskPid)).toBe(false);
+          expect(isProcessAlive(nestedPid)).toBe(false);
+        })),
+        15000,
+      );
+
+      test(
+        `it should terminate everything a task spawned when the daemon is killed`,
+        makeTemporaryEnv({
+          name: `test-package`,
+        }, cleanupDaemon(async ({path, run, runSwitch}) => {
+          await writeLingerScript(path);
+
+          await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
+            `long-task:`,
+            ...NESTED_TASK,
+          ].join(`\n`));
+
+          await run(`install`);
+
+          const taskPromise = runSwitch(`tasks`, `run`, `long-task`).catch(() => {});
+
+          const taskPid = await readPid(ppath.join(path, `task.pid`));
+          const nestedPid = await readPid(ppath.join(path, `nested.pid`));
+
+          expect(isProcessAlive(taskPid)).toBe(true);
+          expect(isProcessAlive(nestedPid)).toBe(true);
+
+          await runSwitch(`switch`, `daemon`, `--kill-all`);
+          await taskPromise;
+
+          await waitUntil(async () => !isProcessAlive(taskPid) && !isProcessAlive(nestedPid));
+
+          expect(isProcessAlive(taskPid)).toBe(false);
+          expect(isProcessAlive(nestedPid)).toBe(false);
+        })),
+        15000,
+      );
+
+      test(
+        `it should terminate everything a task spawned when the task is interrupted`,
+        makeTemporaryEnv({
+          name: `test-package`,
+        }, async ({path, run}) => {
+          await writeLingerScript(path);
+
+          await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
+            `long-task:`,
+            ...NESTED_TASK,
+          ].join(`\n`));
+
+          await run(`install`);
+
+          const {child, closed} = spawnYarnBin(path, [`tasks`, `run`, `--standalone`, `long-task`]);
+
+          const taskPid = await readPid(ppath.join(path, `task.pid`));
+          const nestedPid = await readPid(ppath.join(path, `nested.pid`));
+
+          expect(isProcessAlive(taskPid)).toBe(true);
+          expect(isProcessAlive(nestedPid)).toBe(true);
+
+          await interrupt(child);
+          await closed;
+
+          await waitUntil(async () => !isProcessAlive(taskPid) && !isProcessAlive(nestedPid));
+
+          expect(isProcessAlive(taskPid)).toBe(false);
+          expect(isProcessAlive(nestedPid)).toBe(false);
+        }),
+        15000,
+      );
+
+      test(
+        `it shouldn't terminate the processes a task left in the background`,
+        makeTemporaryEnv({
+          name: `test-package`,
+        }, async ({path, run}) => {
+          await writeLingerScript(path);
+
+          // The background process doesn't share the output of the task,
+          // which would otherwise remain open (and the task with it)
+          await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
+            `spawn-server:`,
+            `  node linger.js server.pid > /dev/null 2>&1 < /dev/null &`,
+            `  while [ ! -s server.pid ]; do sleep 0.1; done`,
+            `  echo "spawned"`,
+          ].join(`\n`));
+
+          await run(`install`);
+
+          const {stdout} = await run(`tasks`, `run`, `--standalone`, `spawn-server`);
+          expect(stdout).toContain(`spawned`);
+
+          const serverPid = await readPid(ppath.join(path, `server.pid`));
+
           try {
-            process.kill(serverPid, 0);
-            processStillRunning = true;
-          } catch {
-            processStillRunning = false;
-          }
+            // Leaves some time for a termination to go through, if any
+            await new Promise(resolve => setTimeout(resolve, 1000));
 
-          expect(processStillRunning).toBe(false);
+            expect(isProcessAlive(serverPid)).toBe(true);
+          } finally {
+            try {
+              process.kill(serverPid, `SIGKILL`);
+            } catch {
+              // Already gone
+            }
+          }
         }),
         15000,
       );
@@ -3105,12 +3377,12 @@ describe(`Commands`, () => {
       );
 
       test(
-        `it should recover cleanly after daemon kill with running long-lived tasks`,
+        `it should recover cleanly after daemon kill with running persistent tasks`,
         makeTemporaryEnv({
           name: `test-package`,
         }, cleanupDaemon(async ({path, run, runSwitch}) => {
           await xfs.writeFilePromise(ppath.join(path, `taskfile`), [
-            `@long-lived`,
+            `@persistent`,
             `server:`,
             `  echo "server-started"`,
             `  sleep 5`,
@@ -3127,14 +3399,14 @@ describe(`Commands`, () => {
           // Wait for warm-up
           await new Promise(resolve => setTimeout(resolve, 700));
 
-          // Kill all daemons (long-lived task is still running)
+          // Kill all daemons (persistent task is still running)
           await runSwitch(`switch`, `daemon`, `--kill-all`);
 
           // Start a fresh daemon
           await runSwitch(`switch`, `daemon`, `--open`);
           await new Promise(resolve => setTimeout(resolve, 200));
 
-          // New daemon should have clean state — no long-lived tasks at all
+          // New daemon should have clean state — no persistent tasks at all
           const {stdout: listStdout} = await runSwitch(`tasks`, `--json`);
           expect(listStdout).toBe(``);
 

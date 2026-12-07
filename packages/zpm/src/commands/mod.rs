@@ -42,6 +42,7 @@ mod set_version_from_sources;
 mod unlink;
 mod unplug;
 mod up;
+mod upgrade_interactive;
 mod version;
 mod workspaces_focus;
 mod workspaces_foreach;
@@ -72,10 +73,12 @@ pub enum YarnCli {
     PrintChangedWorkspaces(debug::print_changed_workspaces::PrintChangedWorkspaces),
     PrintHoisting(debug::print_hoisting::PrintHoisting),
     PrintPlatform(debug::print_platform::PrintPlatform),
+    RunLazyBinary(debug::run_lazy_binary::RunLazyBinary),
     ResolveTask(debug::resolve_task::ResolveTask),
     SyncFs(debug::sync_fs::SyncFs),
 
     Audit(npm::audit::Audit),
+    NpmDeprecate(npm::deprecate::Deprecate),
     NpmInfo(npm::info::Info),
     Login(npm::login::Login),
     LogoutAll(npm::logout_all::LogoutAll),
@@ -87,6 +90,7 @@ pub enum YarnCli {
     NpmTagAdd(npm::tag::add::Add),
     NpmTagList(npm::tag::list::List),
     NpmTagRemove(npm::tag::remove::Remove),
+    NpmUnpublish(npm::unpublish::Unpublish),
     Whoami(npm::whoami::Whoami),
 
     VersionApply(version::apply::VersionApply),
@@ -135,9 +139,11 @@ pub enum YarnCli {
     TaskRun(tasks::run::TaskRun),
     TaskStats(tasks::stats::TaskStats),
     TaskStop(tasks::stop::TaskStop),
+    TaskUi(tasks::ui::TaskUi),
     Unlink(unlink::Unlink),
     Unplug(unplug::Unplug),
     Up(up::Up),
+    UpgradeInteractive(upgrade_interactive::UpgradeInteractive),
     WorkspacesFocus(workspaces_focus::WorkspacesFocus),
     WorkspacesForeach(workspaces_foreach::WorkspacesForeach),
     WorkspacesList(workspaces_list::WorkspacesList),
