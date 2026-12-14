@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, BTreeSet, HashSet, btree_map}, sync::{Arc, LazyLock, Mutex}};
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashSet, btree_map}, sync::{Arc, LazyLock, Mutex}};
 
 use chrono::{DateTime, Utc};
 use colored::Colorize;
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use zpm_utils::{FromFileString, ToFileString};
 
 use crate::{
-    build, cache::CompositeCache, constraints::check_constraints, content_flags::ContentFlags, error::Error, fetchers::{PackageData, SyncFetchAttempt, fetch_locator, patch::has_builtin_patch, try_fetch_locator_sync}, graph::WaitMap, http_npm, linker, lockfile::{Lockfile, LockfileCatalogs, LockfileEntry, LockfileMetadata, LockfilePackageExtension, LockfileProject, LockfileWorkspaceProfiles, catalogs_from_config, workspace_profiles_from_config}, manifest::resolutions::{ResolutionSelector, ResolutionsField}, primitives_exts::{InnerDependencyKind, RangeExt}, project::{InstallMode, Project}, report::{self, ReportContext, async_section, current_report, with_context_result}, resolvers::{Resolution, SyncResolutionAttempt, catalog::{catalog_name, lookup_catalog_entry_in, lookup_catalog_peer_range_in}, resolve_descriptor, resolve_locator, try_resolve_descriptor_sync}, tree_resolver::{ResolutionTree, TreeResolver}
+    build, cache::CompositeCache, constraints::check_constraints, content_flags::ContentFlags, ecosystems::EcosystemInputs, error::Error, fetchers::{PackageData, SyncFetchAttempt, fetch_locator, patch::has_builtin_patch, try_fetch_locator_sync}, graph::WaitMap, http_npm, linker, lockfile::{Lockfile, LockfileCatalogs, LockfileEntry, LockfileIsland, LockfileMetadata, LockfilePackageExtension, LockfileProject, LockfileWorkspaceProfiles, catalogs_from_config, workspace_profiles_from_config}, overrides::{OverrideAction, OverrideMatcher, OverrideSet}, primitives_exts::{InnerDependencyKind, RangeExt}, project::{InstallMode, Project}, report::{self, ReportContext, async_section, current_report, with_context_result}, resolvers::{Resolution, SyncResolutionAttempt, catalog::{catalog_name, lookup_catalog_entry_in, lookup_catalog_peer_range_in}, resolve_descriptor, resolve_locator, try_resolve_descriptor_sync}, tree_resolver::{ResolutionTree, TreeResolver}
 };
 
 #[derive(Clone)]
@@ -35,7 +35,7 @@ pub struct InstallContext<'a> {
     /// The `catalogs`, `resolutions` and `packageExtensions` settings, as
     /// consumed by the normalization
     pub catalogs: Arc<LockfileCatalogs>,
-    pub dependency_overrides: Arc<ResolutionsField>,
+    pub dependency_overrides: Arc<OverrideSet>,
     pub package_extensions: Arc<BTreeMap<SemverDescriptor, LockfilePackageExtension>>,
     /// The `workspaceProfiles` setting, as consumed by the workspace resolver
     pub workspace_profiles: Arc<LockfileWorkspaceProfiles>,
@@ -43,11 +43,9 @@ pub struct InstallContext<'a> {
     /// call `drain` before returning so pending writes aren't dropped
     /// when the runtime shuts down.
     pub background_writes: Option<Arc<http_npm::BackgroundWrites>>,
-    /// The Python version PyPI packages are resolved for; set by islands
-    /// overriding the global `pythonVersion` setting.
-    pub python_version: Option<String>,
-    /// PEP 508 requirements restricting the versions candidates may have.
-    pub pypi_constraints: Vec<String>,
+    /// What each ecosystem resolves its packages with; islands have
+    /// their own.
+    pub ecosystems: EcosystemInputs,
     /// Which packages are lazy (cf the `lazy` module); none without it.
     pub lazy_policy: Option<Arc<crate::lazy::LazyPolicy>>,
     /// The lazy packages to download anyway.
@@ -72,7 +70,7 @@ pub enum RuleEffect {
 #[derive(Debug, Default)]
 pub struct RuleUsage {
     pub catalog_entries: BTreeMap<String, BTreeSet<Ident>>,
-    pub dependency_overrides: BTreeSet<ResolutionSelector>,
+    pub dependency_overrides: BTreeSet<OverrideMatcher>,
     pub package_extensions: BTreeMap<SemverDescriptor, BTreeMap<ExtensionFieldKey, RuleEffect>>,
 }
 
@@ -135,8 +133,7 @@ impl<'a> Default for InstallContext<'a> {
             package_extensions: Arc::new(BTreeMap::new()),
             workspace_profiles: Arc::new(BTreeMap::new()),
             background_writes: None,
-            python_version: None,
-            pypi_constraints: Vec::new(),
+            ecosystems: EcosystemInputs::default(),
             lazy_policy: None,
             fetch_lazy: crate::lazy::FetchLazy::None,
         }
@@ -160,7 +157,7 @@ impl<'a> InstallContext<'a> {
             .collect();
 
         let dependency_overrides = project
-            .map(|project| project.root_workspace().manifest.resolutions.clone())
+            .map(|project| project.root_workspace().manifest.resolutions.to_rules().collect::<OverrideSet>())
             .unwrap_or_default();
 
         let workspace_profiles = project
@@ -1549,11 +1546,11 @@ impl<'a> InstallManager<'a> {
 
         // The Python engine of the project replaces the global pythonVersion
         // setting, for islands and PyPI packages alike
-        if self.context.python_version.is_none() {
+        if self.context.ecosystems.pypi.python_version.is_none() {
             self.result.engine_python_version
                 = crate::builtins::python::resolve_engine_python_version(&self.context, &lockfile).await?;
 
-            self.context.python_version
+            self.context.ecosystems.pypi.python_version
                 = self.result.engine_python_version.clone();
         }
 
@@ -1614,6 +1611,52 @@ impl<'a> InstallManager<'a> {
                 // Merge island results into install state and fetch packages
                 let mut island_locators = Vec::new();
 
+                // The packages whose dependencies aren't the same in all the
+                // islands using them. PyPI locators don't encode the Python
+                // version, but their dependencies are evaluated against the
+                // island's targets: another island (say, on an older Python)
+                // may have different ones.
+                let mut diverging_locators
+                    = BTreeSet::new();
+
+                // What the first island to have a package made of it
+                let mut first_views: BTreeMap<&Locator, &Resolution>
+                    = BTreeMap::new();
+
+                // Lockfile entries are shared (for checksum tracking etc.)
+                for island_result in &island_results {
+                    for (locator, resolution) in &island_result.normalized_resolutions {
+                        island_locators.push(locator.clone());
+
+                        let first_view
+                            = *first_views.entry(locator).or_insert(resolution);
+
+                        if first_view != resolution {
+                            diverging_locators.insert(locator.clone());
+                        }
+
+                        let entry = self.result.lockfile.entries
+                            .entry(locator.clone())
+                            .or_insert_with(|| LockfileEntry {
+                                checksum: None,
+                                resolution: resolution.clone(),
+                            });
+
+                        // Islands targeting different Python versions list
+                        // different variants for the same release; the
+                        // entry keeps all of them, for the fetch below to
+                        // know the package has some, and each island only
+                        // resolves (and selects) its own.
+                        for variant in &resolution.variants {
+                            if !entry.resolution.variants.contains(variant) {
+                                entry.resolution.variants.push(variant.clone());
+                            }
+                        }
+
+                        entry.resolution.variants.sort();
+                    }
+                }
+
                 for island_result in island_results {
                     let island_id = island_result.island_id.clone();
 
@@ -1624,58 +1667,20 @@ impl<'a> InstallManager<'a> {
                     self.result.install_state.island_normalized_resolutions
                         .insert(island_id.clone(), island_result.normalized_resolutions.clone());
 
-                    // Whether the lockfile entries can rebuild this island's
-                    // resolutions exactly (see below)
-                    let mut is_reproducible
-                        = true;
+                    if let Some(input_hash) = &island_result.input_hash {
+                        let shares_diverging_packages = island_result.normalized_resolutions.keys()
+                            .any(|locator| diverging_locators.contains(locator));
 
-                    // Lockfile entries are shared (for checksum tracking etc.)
-                    for (locator, resolution) in &island_result.normalized_resolutions {
-                        island_locators.push(locator.clone());
-
-                        let entry = self.result.lockfile.entries
-                            .entry(locator.clone())
-                            .or_insert_with(|| LockfileEntry {
-                                checksum: None,
-                                resolution: resolution.clone(),
-                            });
-
-                        // PyPI locators don't encode the Python version, but
-                        // their dependencies are evaluated against the
-                        // island's targets: another island (say, on an older
-                        // Python) may have stored different ones. Rebuilding
-                        // this island from the lockfile would then be wrong.
-                        let same_dependencies
-                            = entry.resolution.dependencies == resolution.dependencies
-                                && entry.resolution.peer_dependencies == resolution.peer_dependencies;
-
-                        if !same_dependencies {
-                            is_reproducible = false;
-                        }
-
-                        // Islands targeting different Python versions list
-                        // different variants for the same release; the
-                        // lockfile keeps all of them, and each island only
-                        // resolves (and selects) its own.
-                        for variant in &resolution.variants {
-                            if !entry.resolution.variants.contains(variant) {
-                                entry.resolution.variants.push(variant.clone());
-                            }
-                        }
-
-                        entry.resolution.variants.sort();
-                    }
-
-                    // Without a hash, the next install solves the island again
-                    // (from its locked versions) instead of rebuilding it
-                    if let (Some(input_hash), true) = (&island_result.input_hash, is_reproducible) {
                         self.result.lockfile.island_hashes
-                            .insert(island_id.clone(), input_hash.clone());
+                            .insert(island_id.clone(), crate::island::locked_island_hash(input_hash, shares_diverging_packages));
                     }
 
-                    // Store island descriptor→locator in lockfile
-                    self.result.lockfile.islands
-                        .insert(island_id, island_result.descriptor_to_locator);
+                    // Each island stores what it resolved, along with the
+                    // dependencies its packages have in it
+                    self.result.lockfile.islands.insert(island_id, LockfileIsland {
+                        resolutions: island_result.descriptor_to_locator,
+                        packages: island_result.normalized_resolutions,
+                    });
                 }
 
                 // Fetch all island-resolved packages so package_data is
@@ -2134,7 +2139,7 @@ impl<'a> InstallManager<'a> {
  */
 pub struct DependencyNormalizer<'a> {
     pub catalogs: &'a LockfileCatalogs,
-    pub dependency_overrides: &'a ResolutionsField,
+    pub dependency_overrides: Cow<'a, OverrideSet>,
     pub package_extensions: &'a BTreeMap<SemverDescriptor, LockfilePackageExtension>,
     pub root_workspace: Locator,
     pub rule_usage: Option<&'a Mutex<RuleUsage>>,
@@ -2147,7 +2152,7 @@ impl<'a> DependencyNormalizer<'a> {
 
         Self {
             catalogs: &context.catalogs,
-            dependency_overrides: &context.dependency_overrides,
+            dependency_overrides: Cow::Borrowed(&context.dependency_overrides),
             package_extensions: &context.package_extensions,
             root_workspace: project.root_workspace().locator(),
             rule_usage: Some(&context.rule_usage),
@@ -2157,7 +2162,7 @@ impl<'a> DependencyNormalizer<'a> {
     pub fn from_lockfile(lockfile: &'a Lockfile, root_workspace: Locator) -> Self {
         Self {
             catalogs: &lockfile.project.catalogs,
-            dependency_overrides: &lockfile.project.dependency_overrides,
+            dependency_overrides: Cow::Owned(lockfile.project.dependency_overrides.to_rules().collect()),
             package_extensions: &lockfile.project.package_extensions,
             root_workspace,
             rule_usage: None,
@@ -2181,21 +2186,19 @@ fn normalize_resolution(normalizer: &DependencyNormalizer<'_>, descriptor: &mut 
  */
 fn normalize_resolution_rec(normalizer: &DependencyNormalizer<'_>, descriptor: &mut Descriptor, resolution: &Resolution, apply_overrides: bool, expanded_catalog_entries: &mut BTreeSet<(String, Ident)>) -> Result<(), Error> {
     if apply_overrides {
-        let candidate_resolutions = normalizer.dependency_overrides
-            .get_by_ident(&descriptor.ident);
-
-        let resolution_override = candidate_resolutions
-            .and_then(|overrides| {
-                overrides.iter().find(|(rule, _)| rule.matches(&resolution.locator, &resolution.version, descriptor))
-                    .and_then(|(rule, range)| range.as_ref().map(|range| (rule, range.clone())))
+        let resolution_override = normalizer.dependency_overrides
+            .find(&resolution.locator.ident, &resolution.version, descriptor)
+            .and_then(|rule| match &rule.action {
+                OverrideAction::Replace(range) => Some((&rule.matcher, range.clone())),
+                OverrideAction::Remove => None,
             });
 
-        if let Some((rule, replacement_range)) = resolution_override {
+        if let Some((matcher, replacement_range)) = resolution_override {
             if let Some(rule_usage) = normalizer.rule_usage {
                 let mut rule_usage = rule_usage.lock().unwrap();
 
-                if !rule_usage.dependency_overrides.contains(rule) {
-                    rule_usage.dependency_overrides.insert(rule.clone());
+                if !rule_usage.dependency_overrides.contains(matcher) {
+                    rule_usage.dependency_overrides.insert(matcher.clone());
                 }
             }
 
@@ -2303,13 +2306,13 @@ pub fn normalize_resolutions(context: &InstallContext<'_>, resolution: &Resoluti
 }
 
 fn is_removed_dependency(normalizer: &DependencyNormalizer<'_>, resolution: &Resolution, descriptor: &Descriptor) -> bool {
-    let matching = normalizer.dependency_overrides.get_by_ident(&descriptor.ident)
-        .and_then(|rules| rules.iter().find(|(rule, _)| rule.matches(&resolution.locator, &resolution.version, descriptor)));
-    let Some((rule, None)) = matching else {
+    let matching = normalizer.dependency_overrides
+        .find(&resolution.locator.ident, &resolution.version, descriptor);
+    let Some(rule) = matching.filter(|rule| rule.action == OverrideAction::Remove) else {
         return false;
     };
     if let Some(usage) = normalizer.rule_usage {
-        usage.lock().unwrap().dependency_overrides.insert(rule.clone());
+        usage.lock().unwrap().dependency_overrides.insert(rule.matcher.clone());
     }
     true
 }

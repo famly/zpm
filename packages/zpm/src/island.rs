@@ -7,8 +7,9 @@ use zpm_utils::FromFileString;
 use crate::error::Error;
 use crate::install::InstallContext;
 use crate::island_provider::IslandDependencyProvider;
-use crate::island_types::{IslandPackage, IslandVersion, IslandVersionSet};
-use crate::lockfile::Lockfile;
+use crate::island_types::{IslandPackage, IslandPackageKey, IslandVersion, IslandVersionSet};
+use crate::lockfile::{Lockfile, LockfileIsland};
+use crate::overrides::{OverrideAction, OverrideSet};
 use crate::project::Workspace;
 use crate::resolvers::Resolution;
 
@@ -104,7 +105,7 @@ pub async fn resolve_island(
     // requested from the workspace) keep the version uv had locked instead
     // of jumping to the latest release
     for (ident, locator) in seed_locked_versions(ctx, island) {
-        locked_versions.entry(ident).or_insert(locator);
+        locked_versions.entry(IslandPackageKey::new(ident)).or_insert(locator);
     }
 
     // Phase 3: Build root_deps (workspace singletons) and workspace_deps
@@ -130,7 +131,7 @@ pub async fn resolve_island(
 
         // Root depends on each workspace as an exact singleton
         root_deps.insert(
-            IslandPackage::Named(workspace.name.clone()),
+            IslandPackage::Named(IslandPackageKey::new(workspace.name.clone())),
             IslandVersionSet::exact_singleton(ws_version),
         );
 
@@ -169,14 +170,17 @@ pub async fn resolve_island(
     let input_hash
         = island_input_hash(&island_context(ctx, island), island, &workspace_deps);
 
-    if !ctx.refresh_lockfile && lockfile.island_hashes.get(&island.id) == Some(&input_hash) {
-        if let Some(locked_island) = lockfile.islands.get(&island.id) {
-            let is_complete
-                = locked_island.values().all(|locator| lockfile.entries.contains_key(locator));
+    let is_locked = lockfile.island_hashes.get(&island.id)
+        .is_some_and(|locked_hash| is_locked_island_hash(locked_hash, &input_hash));
 
-            if is_complete {
+    if !ctx.refresh_lockfile && is_locked {
+        if let Some(locked_island) = lockfile.islands.get(&island.id) {
+            let has_all_packages
+                = locked_island.resolutions.values().all(|locator| locked_island.packages.contains_key(locator));
+
+            if has_all_packages {
                 let mut result
-                    = island_result_from_lockfile(&island.id, locked_island, lockfile)?;
+                    = island_result_from_lockfile(&island.id, locked_island)?;
 
                 // Workspaces aren't stored in the lockfile; the island's own
                 // workspaces and the ones they depend on are added back
@@ -216,8 +220,14 @@ pub async fn resolve_island(
                     result.normalized_resolutions.insert(locator, resolution);
                 }
 
-                result.input_hash = Some(input_hash);
-                return Ok(result);
+                // The lockfile doesn't store everything: the dependencies
+                // that must be resolved by every install (`link:`,
+                // `portal:`, ...) aren't in it. An island that has some is
+                // solved again, from the versions it locked.
+                if has_all_dependencies(&result) {
+                    result.input_hash = Some(input_hash);
+                    return Ok(result);
+                }
             }
         }
     }
@@ -309,6 +319,38 @@ pub async fn resolve_island(
     Ok(result)
 }
 
+/// Whether every dependency of the island's packages resolves to something.
+/// That includes the dependencies a package also lists as peer dependencies:
+/// they're what it gets when nobody provides it the peer.
+fn has_all_dependencies(result: &IslandResolutionResult) -> bool {
+    result.normalized_resolutions.values().all(|resolution| {
+        resolution.dependencies.values()
+            .all(|descriptor| result.descriptor_to_locator.contains_key(descriptor))
+    })
+}
+
+/// The hash the lockfile stores for an island, from the hash of its inputs.
+///
+/// Islands used to share the lockfile entries of their packages, so the
+/// builds from back then rebuild an island from whatever dependencies the
+/// last island of the lockfile has for them. That's only right when the
+/// islands agree; the hash of an island that has packages other islands
+/// see differently is thus stored in a form those builds don't recognize,
+/// which has them solve the island again rather than trust the lockfile.
+pub fn locked_island_hash(input_hash: &zpm_utils::Hash64, shares_diverging_packages: bool) -> zpm_utils::Hash64 {
+    use zpm_utils::ToFileString;
+
+    if !shares_diverging_packages {
+        return input_hash.clone();
+    }
+
+    zpm_utils::Hash64::from_data(format!("island-edges-v1\n{}", input_hash.to_file_string()).as_bytes())
+}
+
+fn is_locked_island_hash(locked_hash: &zpm_utils::Hash64, input_hash: &zpm_utils::Hash64) -> bool {
+    locked_hash == input_hash || locked_hash == &locked_island_hash(input_hash, true)
+}
+
 /// Hash of everything an island's resolution depends on, besides the
 /// registry content itself.
 fn island_input_hash(ctx: &InstallContext<'_>, island: &ResolvedIsland, workspace_deps: &BTreeMap<Ident, BTreeMap<Ident, Descriptor>>) -> zpm_utils::Hash64 {
@@ -325,38 +367,43 @@ fn island_input_hash(ctx: &InstallContext<'_>, island: &ResolvedIsland, workspac
         }
     }
 
-    for (selector, range) in ctx.dependency_overrides.iter() {
-        parts.push(format!("override:{}={}", selector.to_file_string(), range.as_ref().map(|range| range.to_file_string()).unwrap_or_default()));
+    for rule in ctx.dependency_overrides.iter() {
+        let replacement = match &rule.action {
+            OverrideAction::Replace(range) => range.to_file_string(),
+            OverrideAction::Remove => String::new(),
+        };
+
+        parts.push(format!("override:{}={}", rule.matcher.fingerprint(), replacement));
     }
 
-    for constraint in &ctx.pypi_constraints {
-        parts.push(format!("constraint:{}", constraint));
+    // The extensions and the catalogs change what the packages of the
+    // island depend on, like the overrides do
+    for (descriptor, extension) in ctx.package_extensions.iter() {
+        let extension = zpm_parsers::JsonDocument::to_string(extension)
+            .expect("Assertion failed: Package extensions should always be serializable");
+
+        parts.push(format!("extension:{}={}", descriptor.to_file_string(), extension));
     }
 
-    if let Some(project) = ctx.project {
-        let targets
-            = crate::python_env::PythonTargets::from_config(&project.config, ctx.python_version.as_deref());
-
-        parts.push(targets.fingerprint());
-        parts.push(format!("registry:{}", project.config.settings.pypi_registry_server.value));
-        parts.push(format!("age-gate:{:?}", project.config.settings.pypi_minimal_age_gate.value));
-
-        for rule in &project.config.settings.package_rules {
-            parts.push(format!("rule:{:?}:{:?}", rule.package_filter.value.as_ref().map(|filter| filter.to_file_string()), rule.pypi_registry_server.value));
+    for (name, catalog) in ctx.catalogs.iter() {
+        for (ident, range) in catalog {
+            parts.push(format!("catalog:{}:{}={}", name, ident.to_file_string(), range.to_file_string()));
         }
     }
+
+    parts.extend(ctx.ecosystems.fingerprint(ctx.project));
 
     zpm_utils::Hash64::from_data(parts.join("\n").as_bytes())
 }
 
 /// The install context used to resolve an island:
 ///
-/// - `pythonVersion` can be overridden per island;
+/// - each ecosystem resolves the packages of the island with the inputs
+///   the island has for it (`pythonVersion` and `pypiConstraints`, for
+///   PyPI);
 /// - the `resolutions` of the island's workspaces apply to the island (on
 ///   top of the root workspace's), which lets each Python project keep its
-///   own overrides (uv's `override-dependencies`);
-/// - `pypiConstraints` restrict the candidate versions of the packages
-///   they mention (uv's `constraint-dependencies`).
+///   own overrides (uv's `override-dependencies`).
 fn island_context<'a>(ctx: &InstallContext<'a>, island: &ResolvedIsland) -> InstallContext<'a> {
     let mut island_ctx
         = ctx.clone();
@@ -365,19 +412,8 @@ fn island_context<'a>(ctx: &InstallContext<'a>, island: &ResolvedIsland) -> Inst
         return island_ctx;
     };
 
-    let definition
-        = project.config.settings.unstable_islands.get(&island.id);
-
-    // Islands without a pythonVersion of their own use the one of their
-    // `.python-version`, then the one of the project
-    island_ctx.python_version = definition
-        .and_then(|definition| definition.python_version.value.clone())
-        .or_else(|| island.engine_python_version.clone())
-        .or_else(|| ctx.python_version.clone());
-
-    island_ctx.pypi_constraints = definition
-        .map(|definition| definition.pypi_constraints.iter().map(|constraint| constraint.value.clone()).collect())
-        .unwrap_or_default();
+    island_ctx.ecosystems
+        = ctx.ecosystems.for_island(project, island);
 
     let root_ident
         = project.root_workspace().name.clone();
@@ -385,17 +421,17 @@ fn island_context<'a>(ctx: &InstallContext<'a>, island: &ResolvedIsland) -> Inst
     let island_overrides
         = project.workspaces.iter()
             .filter(|workspace| workspace.name != root_ident && island.workspace_idents.contains(&workspace.name))
-            .flat_map(|workspace| workspace.manifest.resolutions.iter().map(|(selector, range)| (selector.clone(), range.clone())))
+            .flat_map(|workspace| workspace.manifest.resolutions.to_rules())
             .collect::<Vec<_>>();
 
     if !island_overrides.is_empty() {
         // Island rules come first so they take precedence over the root ones
-        let entries
+        let rules
             = island_overrides.into_iter()
-                .chain(ctx.dependency_overrides.iter().map(|(selector, range)| (selector.clone(), range.clone())));
+                .chain(ctx.dependency_overrides.iter().cloned());
 
         island_ctx.dependency_overrides
-            = std::sync::Arc::new(crate::manifest::resolutions::ResolutionsField::from_entries(entries));
+            = std::sync::Arc::new(OverrideSet::new(rules));
     }
 
     island_ctx
@@ -450,18 +486,17 @@ async fn resolve_variants(ctx: &InstallContext<'_>, result: &mut IslandResolutio
 /// Build an IslandResolutionResult from cached lockfile data.
 fn island_result_from_lockfile(
     island_id: &str,
-    locked_island: &BTreeMap<Descriptor, Locator>,
-    lockfile: &Lockfile,
+    locked_island: &LockfileIsland,
 ) -> Result<IslandResolutionResult, Error> {
     let mut normalized_resolutions = BTreeMap::new();
 
-    for locator in locked_island.values() {
-        if let Some(entry) = lockfile.entries.get(locator) {
+    for locator in locked_island.resolutions.values() {
+        if let Some(resolution) = locked_island.packages.get(locator) {
             let mut resolution
-                = entry.resolution.clone();
+                = resolution.clone();
 
             // Only keep the variants this island resolved
-            resolution.variants.retain(|variant| locked_island.contains_key(variant));
+            resolution.variants.retain(|variant| locked_island.resolutions.contains_key(variant));
 
             normalized_resolutions.insert(locator.clone(), resolution);
         }
@@ -470,7 +505,7 @@ fn island_result_from_lockfile(
     Ok(IslandResolutionResult {
         island_id: island_id.to_string(),
         input_hash: None,
-        descriptor_to_locator: locked_island.clone(),
+        descriptor_to_locator: locked_island.resolutions.clone(),
         normalized_resolutions,
     })
 }
@@ -533,33 +568,16 @@ fn seed_locked_versions(ctx: &InstallContext<'_>, island: &ResolvedIsland) -> BT
 fn build_locked_versions(
     island: &ResolvedIsland,
     lockfile: &Lockfile,
-) -> BTreeMap<Ident, Locator> {
+) -> BTreeMap<IslandPackageKey, Locator> {
     let mut locked = BTreeMap::new();
 
     if let Some(locked_island) = lockfile.islands.get(&island.id) {
-        for locator in locked_island.values() {
-            locked.entry(locator.ident.clone()).or_insert_with(|| locator.clone());
+        for locator in locked_island.resolutions.values() {
+            locked.entry(IslandPackageKey::new(locator.ident.clone())).or_insert_with(|| locator.clone());
         }
     }
 
     locked
-}
-
-/// Convert a semver Range to an IslandVersionSet.
-///
-/// Returns `Some` for semver ranges (AnonymousSemver, RegistrySemver) and
-/// `None` for all other range types. Non-semver ranges are handled by
-/// pre-resolving them via `resolve_descriptor` before entering pubgrub.
-pub fn range_to_version_set(range: &zpm_primitives::Range) -> Option<IslandVersionSet> {
-    match range {
-        zpm_primitives::Range::AnonymousSemver(params) => {
-            Some(IslandVersionSet::from_semver_range(&params.range))
-        }
-        zpm_primitives::Range::RegistrySemver(params) => {
-            Some(IslandVersionSet::from_semver_range(&params.range))
-        }
-        _ => None,
-    }
 }
 
 /// Convert pubgrub solution into the ZPM resolution data structures.
@@ -579,13 +597,13 @@ fn convert_solution(
         // Skip the virtual root
         let ident = match package {
             IslandPackage::Root => continue,
-            IslandPackage::Named(ident) => ident,
+            IslandPackage::Named(key) => &key.ident,
             IslandPackage::ExtraProxy { .. } => continue,
-            IslandPackage::ExtraFeature { ident, extra } => {
+            IslandPackage::ExtraFeature { key, extra } => {
                 let raw_locator = island_version.0.clone();
 
                 if let Some(resolution) = extra_resolution_cache.get(&(raw_locator.clone(), extra.clone())) {
-                    extra_resolutions.push((ident.clone(), raw_locator, resolution.clone()));
+                    extra_resolutions.push((key.ident.clone(), raw_locator, resolution.clone()));
                 }
 
                 continue;

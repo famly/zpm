@@ -3,15 +3,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use rkyv::Archive;
 use serde::{Deserialize, Serialize};
 use serde::de::IgnoredAny;
-use zpm_primitives::{Descriptor, Ident, Locator, PeerRange, PypiRegistryReference, Range, Reference, Registry, RegistryReference, SemverPeerRange, WorkspaceIdentRange, WorkspaceIdentReference, descriptor_map_serializer, descriptor_map_deserializer};
+use zpm_primitives::{Descriptor, Ident, Locator, PeerRange, Range, Reference, Registry, RegistryReference, SemverPeerRange, WorkspaceIdentRange, WorkspaceIdentReference, descriptor_map_serializer, descriptor_map_deserializer};
 use zpm_utils::{Path, Requirements};
 
 use zpm_parsers::JsonDocument;
 
 use crate::{
-    error::Error, http_npm, install::{normalize_resolutions, InstallContext, InstallOpResult, IntoResolutionResult, ResolutionResult}, manifest::{RemoteManifest, bin::BinField},
+    ecosystems::{EcosystemRange, EcosystemReference}, error::Error, http_npm, install::{normalize_resolutions, InstallContext, InstallOpResult, IntoResolutionResult, ResolutionResult}, manifest::{RemoteManifest, bin::BinField},
 };
 
+pub mod alias;
 pub mod builtin;
 pub mod catalog;
 pub mod exec;
@@ -178,23 +179,8 @@ pub enum SyncResolutionAttempt {
 
 pub fn try_resolve_descriptor_sync(context: InstallContext<'_>, descriptor: Descriptor, dependencies: Vec<InstallOpResult>) -> Result<SyncResolutionAttempt, Error> {
     match &descriptor.range {
-        Range::RegistrySemver(params) if params.ident.is_some()
-            => Ok(SyncResolutionAttempt::Success(npm::resolve_aliased(&descriptor, dependencies)?)),
-
-        Range::RegistryTag(params) if params.ident.is_some()
-            => Ok(SyncResolutionAttempt::Success(npm::resolve_aliased(&descriptor, dependencies)?)),
-
-        Range::PypiSpecifier(params) if params.ident.is_some()
-            => Ok(SyncResolutionAttempt::Success(pypi::resolve_aliased(&descriptor, dependencies)?)),
-
-        Range::PypiTag(params) if params.ident.is_some()
-            => Ok(SyncResolutionAttempt::Success(pypi::resolve_aliased(&descriptor, dependencies)?)),
-
-        Range::JsrSemver(params) if params.ident.is_some()
-            => Ok(SyncResolutionAttempt::Success(jsr::resolve_aliased(&descriptor, dependencies)?)),
-
-        Range::JsrTag(params) if params.ident.is_some()
-            => Ok(SyncResolutionAttempt::Success(jsr::resolve_aliased(&descriptor, dependencies)?)),
+        range if range.is_alias()
+            => Ok(SyncResolutionAttempt::Success(alias::resolve_descriptor(&descriptor, dependencies)?)),
 
         Range::Link(params)
             => Ok(SyncResolutionAttempt::Success(link::resolve_descriptor(&context, &descriptor, params)?)),
@@ -225,14 +211,11 @@ pub async fn resolve_descriptor(context: InstallContext<'_>, descriptor: Descrip
     }
 
     match &descriptor.range {
+        range if range.is_alias()
+            => alias::resolve_descriptor(&descriptor, dependencies),
+
         Range::Builtin(params)
             => builtin::resolve_builtin_descriptor(&context, &descriptor, params).await,
-
-        Range::AnonymousSemver(params)
-            => semver::resolve_descriptor(&context, &descriptor, params).await,
-
-        Range::AnonymousTag(params)
-            => tag::resolve_descriptor(&context, &descriptor, params).await,
 
         Range::Git(params)
             => git::resolve_descriptor(&context, &descriptor, params).await,
@@ -258,36 +241,6 @@ pub async fn resolve_descriptor(context: InstallContext<'_>, descriptor: Descrip
         Range::Portal(params)
             => portal::resolve_descriptor(&context, &descriptor, params, dependencies),
 
-        Range::RegistrySemver(params) => match params.ident.is_some() {
-            true => npm::resolve_aliased(&descriptor, dependencies),
-            false => npm::resolve_semver_descriptor(&context, &descriptor, params).await,
-        },
-
-        Range::RegistryTag(params) => match params.ident.is_some() {
-            true => npm::resolve_aliased(&descriptor, dependencies),
-            false => npm::resolve_tag_descriptor(&context, &descriptor, params).await,
-        },
-
-        Range::PypiSpecifier(params) => match params.ident.is_some() {
-            true => pypi::resolve_aliased(&descriptor, dependencies),
-            false => pypi::resolve_specifier_descriptor(&context, &descriptor, params).await,
-        },
-
-        Range::PypiTag(params) => match params.ident.is_some() {
-            true => pypi::resolve_aliased(&descriptor, dependencies),
-            false => pypi::resolve_tag_descriptor(&context, &descriptor, params).await,
-        },
-
-        Range::JsrSemver(params) => match params.ident.is_some() {
-            true => jsr::resolve_aliased(&descriptor, dependencies),
-            false => jsr::resolve_semver_descriptor(&context, &descriptor, params).await,
-        },
-
-        Range::JsrTag(params) => match params.ident.is_some() {
-            true => jsr::resolve_aliased(&descriptor, dependencies),
-            false => jsr::resolve_tag_descriptor(&context, &descriptor, params).await,
-        },
-
         Range::WorkspacePath(params)
             => workspace::resolve_path_descriptor(&context, &descriptor, params),
 
@@ -298,6 +251,14 @@ pub async fn resolve_descriptor(context: InstallContext<'_>, descriptor: Descrip
         Range::WorkspaceIdent(_) |
         Range::Virtual(_) => {
             panic!("Those ranges should never end up being passed to a resolver");
+        }
+
+        // The other ranges ask for a package of a registry
+        range => {
+            let range = EcosystemRange::of(range)
+                .expect("Assertion failed: Every range that isn't resolved above should belong to an ecosystem");
+
+            range.resolve_descriptor(&context, &descriptor).await
         }
     }
 }
@@ -331,22 +292,6 @@ pub async fn resolve_locator(context: InstallContext<'_>, locator: Locator, depe
         Reference::Patch(params)
             => patch::resolve_locator(&context, &locator, params, dependencies).await,
 
-        Reference::Shorthand(params)
-            => npm::resolve_locator(&context, &locator, &RegistryReference {ident: locator.ident.clone(), version: params.version.clone(), url: None}).await,
-
-        Reference::Registry(params)
-            => npm::resolve_locator(&context, &locator, params).await,
-
-        Reference::PypiShorthand(params)
-            => pypi::resolve_locator(&context, &locator, &PypiRegistryReference {
-                ident: locator.ident.clone(),
-                version: params.version.clone(),
-                url: params.url.clone(),
-            }).await,
-
-        Reference::PypiRegistry(params)
-            => pypi::resolve_locator(&context, &locator, params).await,
-
         Reference::Virtual(_)
             => Err(Error::Unsupported)?,
 
@@ -355,6 +300,14 @@ pub async fn resolve_locator(context: InstallContext<'_>, locator: Locator, depe
 
         Reference::WorkspacePath(params)
             => workspace::resolve_locator_path(&context, &locator, params),
+
+        // The other references are packages of a registry
+        _ => {
+            let reference = EcosystemReference::of(&locator)
+                .expect("Assertion failed: Every reference that isn't resolved above should belong to an ecosystem");
+
+            reference.resolve_locator(&context, &locator).await
+        }
     }
 }
 
