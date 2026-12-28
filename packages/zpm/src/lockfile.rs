@@ -187,7 +187,7 @@ impl LockfileProject {
                 .with_project(Some(project));
 
         let all_overrides
-            = &project.root_workspace().manifest.resolutions;
+            = &project.root_manifest().resolutions;
 
         // Finding out which rules are used requires to normalize all the
         // packages once more; no need to pay for it if there's no rule.
@@ -240,7 +240,11 @@ impl LockfileProject {
             = LockfileWorkspaceProfiles::new();
 
         for workspace in &project.workspaces {
-            for name in applicable_profiles(&context.workspace_profiles, &workspace.manifest)? {
+            let Some(manifest) = workspace.package_json() else {
+                continue;
+            };
+
+            for name in applicable_profiles(&context.workspace_profiles, manifest)? {
                 if let Some(profile) = context.workspace_profiles.get(name) {
                     workspace_profiles.entry(name.to_string())
                         .or_insert_with(|| profile.clone());
@@ -334,6 +338,27 @@ pub struct Lockfile {
 }
 
 impl Lockfile {
+    /// The dependencies the lockfile has a resolution for, including those
+    /// of the islands.
+    pub fn all_descriptors(&self) -> impl Iterator<Item = &Descriptor> {
+        self.tree_descriptors(|_| true)
+    }
+
+    /// Same as `all_descriptors`, but only for the trees the filter accepts:
+    /// the main tree is None, and each island is its id.
+    pub fn tree_descriptors(&self, is_selected: impl Fn(Option<&str>) -> bool) -> impl Iterator<Item = &Descriptor> {
+        let project_descriptors = is_selected(None)
+            .then(|| self.resolutions.keys())
+            .into_iter()
+            .flatten();
+
+        let island_descriptors = self.islands.iter()
+            .filter(move |(island_id, _)| is_selected(Some(island_id.as_str())))
+            .flat_map(|(_, island)| island.resolutions.keys());
+
+        project_descriptors.chain(island_descriptors)
+    }
+
     pub fn new() -> Self {
         Self {
             metadata: LockfileMetadata::new(),
@@ -503,7 +528,9 @@ impl Serialize for Lockfile {
         for (island_id, island) in &self.islands {
             let mut island_entries_map: BTreeMap<Locator, MultiKeyLockfileEntry> = BTreeMap::new();
             for (descriptor, locator) in &island.resolutions {
-                if descriptor.range.details().transient_resolution {
+                // Unlike in the rest of the project, no other descriptor of
+                // the island resolves to what an alias stands for
+                if descriptor.range.details().transient_resolution && !descriptor.range.is_alias() {
                     continue;
                 }
 

@@ -4,7 +4,7 @@ use rkyv::Archive;
 use zpm_macro_enum::zpm_enum;
 use zpm_utils::{DataType, Hash64, Path, ToFileString, UrlEncoded};
 
-use super::{Ident, Locator};
+use super::{EcosystemName, Ident, Locator};
 
 fn format_patch(inner: &UrlEncoded<Locator>, path: &str, checksum: &Option<Hash64>) -> String {
     match checksum {
@@ -31,6 +31,13 @@ fn format_pypi_registry(ident: &Ident, version: &crate::PypiVersion, url: Option
     match url {
         Some(url) => format!("pypi:{}@{}#{}", ident.to_file_string(), version.to_file_string(), url.to_file_string()),
         None => format!("pypi:{}@{}", ident.to_file_string(), version.to_file_string()),
+    }
+}
+
+fn format_cargo(ident: Option<&Ident>, version: &crate::CargoVersion) -> String {
+    match ident {
+        Some(ident) => format!("cargo:{}@{}", ident.to_file_string(), version.to_file_string()),
+        None => format!("cargo:{}", version.to_file_string()),
     }
 }
 
@@ -101,6 +108,23 @@ pub enum Reference {
         url: Option<UrlEncoded<String>>,
     },
 
+    /// A crate from crates.io.
+    #[pattern(r"cargo:(?<version>[^#@]*)")]
+    #[to_file_string(|params| format_cargo(None, &params.version))]
+    #[to_print_string(|params| DataType::Reference.colorize(&format_cargo(None, &params.version)))]
+    CargoShorthand {
+        version: crate::CargoVersion,
+    },
+
+    /// A crate from crates.io, installed under another name.
+    #[pattern(r"cargo:(?<ident>[^#@]+)@(?<version>[^#@]*)")]
+    #[to_file_string(|params| format_cargo(Some(&params.ident), &params.version))]
+    #[to_print_string(|params| DataType::Reference.colorize(&format_cargo(Some(&params.ident), &params.version)))]
+    CargoRegistry {
+        ident: Ident,
+        version: crate::CargoVersion,
+    },
+
     #[pattern(r"file:(?<path>.*\.(?:tgz|tar\.gz))(?:#(?<hash>[a-f0-9]*))?")]
     #[to_file_string(|params| format_local("file", &params.path, &params.hash))]
     #[to_print_string(|params| DataType::Reference.colorize(&format_local("file", &params.path, &params.hash)))]
@@ -142,6 +166,20 @@ pub enum Reference {
     Exec {
         path: String,
         hash: Option<Hash64>,
+    },
+
+    /// A package of an ecosystem, resolved from an `ecosystem:` range (cf
+    /// `Range::Qualified`); its dependencies are about the same ecosystem.
+    #[pattern(r"ecosystem:(?<ecosystem>[a-z]+)/(?<inner>.*)$")]
+    #[to_file_string(|params| format!("ecosystem:{}/{}", params.ecosystem.to_file_string(), params.inner.to_file_string()))]
+    #[to_print_string(|params| DataType::Reference.colorize(&format!("ecosystem:{}/{}", params.ecosystem.to_file_string(), params.inner.to_file_string())))]
+    #[struct_attr(rkyv(serialize_bounds(__S: rkyv::ser::Writer + rkyv::ser::Allocator + rkyv::ser::Sharing, <__S as rkyv::rancor::Fallible>::Error: rkyv::rancor::Source)))]
+    #[struct_attr(rkyv(deserialize_bounds(__D: rkyv::de::Pooling, <__D as rkyv::rancor::Fallible>::Error: rkyv::rancor::Source)))]
+    #[struct_attr(rkyv(bytecheck(bounds(__C: rkyv::validation::ArchiveContext + rkyv::validation::SharedContext, <__C as rkyv::rancor::Fallible>::Error: rkyv::rancor::Source))))]
+    Qualified {
+        ecosystem: EcosystemName,
+        #[rkyv(omit_bounds)]
+        inner: Box<Reference>,
     },
 
     #[pattern(r"patch:(?<inner>.*)#(?<path>.*?)(?:&checksum=(?<checksum>[a-f0-9]*))?$")]
@@ -224,10 +262,15 @@ impl Reference {
                 url: params.url.clone(),
             }.into()),
 
+            Reference::CargoShorthand(params) => Some(CargoRegistryReference {
+                ident: ident.clone(),
+                version: params.version.clone(),
+            }.into()),
+
             // Those already name their package. Urls are the tarballs of
             // registries that don't follow the conventional layout, as
             // found in old lockfiles.
-            Reference::Registry(_) | Reference::PypiRegistry(_) | Reference::Url(_)
+            Reference::Registry(_) | Reference::PypiRegistry(_) | Reference::CargoRegistry(_) | Reference::Url(_)
                 => Some(self.clone()),
 
             _ => None,
@@ -241,7 +284,16 @@ impl Reference {
             return params.inner.0.reference.must_bind() || (params.path.as_str() != "<builtin>" && !params.path.as_str().starts_with("~/"));
         }
 
-        matches!(&self, Reference::Link(_) | Reference::Portal(_) | Reference::Tarball(_) | Reference::Folder(_) | Reference::Exec(_))
+        matches!(self.unqualified_reference(), Reference::Link(_) | Reference::Portal(_) | Reference::Tarball(_) | Reference::Folder(_) | Reference::Exec(_))
+    }
+
+    /// The reference without the ecosystem it may be qualified with (cf
+    /// `Reference::Qualified`), which tells where the package is.
+    pub fn unqualified_reference(&self) -> &Reference {
+        match self {
+            Reference::Qualified(params) => &params.inner,
+            _ => self,
+        }
     }
 
     pub fn is_workspace_reference(&self) -> bool {
@@ -249,7 +301,7 @@ impl Reference {
     }
 
     pub fn is_disk_reference(&self) -> bool {
-        matches!(&self, Reference::WorkspaceIdent(_) | Reference::WorkspacePath(_) | Reference::Portal(_) | Reference::Link(_))
+        matches!(self.unqualified_reference(), Reference::WorkspaceIdent(_) | Reference::WorkspacePath(_) | Reference::Portal(_) | Reference::Link(_))
     }
 
     pub fn is_virtual_reference(&self) -> bool {
@@ -257,11 +309,11 @@ impl Reference {
     }
 
     pub fn is_portal(&self) -> bool {
-        matches!(&self, Reference::Portal(_))
+        matches!(self.unqualified_reference(), Reference::Portal(_))
     }
 
     pub fn is_link(&self) -> bool {
-        matches!(&self, Reference::Link(_))
+        matches!(self.unqualified_reference(), Reference::Link(_))
     }
 
     pub fn inner_locator(&self) -> Option<&Locator> {
@@ -312,6 +364,14 @@ impl Reference {
                 format!("pypi-{}", params.version.to_file_string())
             },
 
+            Reference::CargoShorthand(params) => {
+                format!("cargo-{}", params.version.to_file_string())
+            },
+
+            Reference::CargoRegistry(params) => {
+                format!("cargo-{}", params.version.to_file_string())
+            },
+
             Reference::Tarball(_) => {
                 "file".to_string()
             },
@@ -326,6 +386,10 @@ impl Reference {
 
             Reference::Patch(_) => {
                 "patch".to_string()
+            },
+
+            Reference::Qualified(params) => {
+                format!("{}-{}", params.ecosystem.to_file_string(), params.inner.slug())
             },
 
             Reference::Portal(_) => {
@@ -416,6 +480,34 @@ mod tests {
 
         // What we write back must parse into the very same reference
         assert_eq!(Reference::from_file_string(&expected).unwrap(), reference);
+    }
+
+    #[rstest]
+    #[case("cargo:1.0.219", "cargo-1.0.219")]
+    #[case("cargo:300.5.0+3.5.0", "cargo-300.5.0+3.5.0")]
+    #[case("cargo:openssl-src@300.5.0+3.5.0", "cargo-300.5.0+3.5.0")]
+    fn test_cargo_references(#[case] str: &str, #[case] slug: &str) {
+        let reference
+            = Reference::from_file_string(str).unwrap();
+
+        assert!(matches!(reference, Reference::CargoShorthand(_) | Reference::CargoRegistry(_)));
+        assert_eq!(reference.to_file_string(), str);
+        assert_eq!(reference.slug(), slug);
+    }
+
+    #[test]
+    fn test_cargo_reference_aliasing() {
+        let reference
+            = Reference::from_file_string("cargo:0.10.73").unwrap();
+
+        assert_eq!(reference.aliasing(&crate::Ident::new("openssl")).unwrap().to_file_string(), "cargo:openssl@0.10.73");
+    }
+
+    #[rstest]
+    #[case("cargo:^1.0.0")]
+    #[case("cargo:1.0")]
+    fn test_cargo_references_are_pinned(#[case] str: &str) {
+        assert!(Reference::from_file_string(str).is_err());
     }
 
     #[test]

@@ -1,16 +1,20 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use pubgrub::Reporter;
-use zpm_primitives::{Descriptor, Ident, Locator, Reference, ShorthandReference, WorkspaceIdentReference};
-use zpm_utils::FromFileString;
+use pubgrub::{Reporter, VersionSet};
+use zpm_primitives::{Descriptor, EcosystemName, Ident, Locator, WorkspaceIdentReference};
+use zpm_utils::ToFileString;
 
+use crate::cargo::workspace::{IslandCrates, describe_island_crates};
+use crate::ecosystems::{DependencySlot, EcosystemExt, EcosystemRange, EcosystemReference, SolvedLocator, SolvedPackage};
 use crate::error::Error;
-use crate::install::InstallContext;
-use crate::island_provider::IslandDependencyProvider;
+use crate::install::{InstallContext, normalize_resolutions, verify_resolution_consistency};
+use crate::island_provider::{IslandDependencyProvider, LockedVersions};
 use crate::island_types::{IslandPackage, IslandPackageKey, IslandVersion, IslandVersionSet};
 use crate::lockfile::{Lockfile, LockfileIsland};
+use crate::linker;
 use crate::overrides::{OverrideAction, OverrideSet};
-use crate::project::{Project, Workspace};
+use crate::project::{Project, Workspace, is_island_workspace};
+use crate::report::{ReportContext, with_context_result};
 use crate::resolvers::Resolution;
 
 /// A resolved island: config globs have been evaluated against the
@@ -22,6 +26,12 @@ pub struct ResolvedIsland {
     pub workspace_idents: BTreeSet<Ident>,
     pub root_descriptors: BTreeSet<Descriptor>,
     pub linker: zpm_config::IslandLinker,
+
+    /// The ecosystem whose packages the linker of the island installs, which
+    /// is the one of its workspaces
+    pub ecosystem: EcosystemName,
+    /// The crates of the island, for the ones reading Cargo.toml files
+    pub crates: Option<IslandCrates>,
 
     /// The Python version of the island's own `.python-version`, once
     /// resolved (cf `Project::island_engines`)
@@ -35,54 +45,127 @@ pub struct IslandResolutionResult {
     pub input_hash: Option<zpm_utils::Hash64>,
     pub descriptor_to_locator: BTreeMap<Descriptor, Locator>,
     pub normalized_resolutions: BTreeMap<Locator, Resolution>,
+
+    /// The dependencies of the workspaces of the island as they're
+    /// declared, before any rule of the project got applied to them
+    pub declared_dependencies: BTreeMap<Locator, BTreeMap<Ident, Descriptor>>,
 }
 
-/// Build resolved islands from config settings + project workspaces.
-/// Validates that no workspace belongs to more than one island and
-/// that no island is empty.
-pub fn resolve_islands(
-    config_islands: &BTreeMap<String, zpm_config::IslandDefinition>,
-    workspaces: &[Workspace],
-) -> Result<Vec<ResolvedIsland>, Error> {
-    let mut resolved = Vec::new();
-    let mut workspace_to_island: BTreeMap<Ident, String> = BTreeMap::new();
+/// Makes sure that each workspace is installed by a single island or by
+/// the project, which only installs those of npm.
+pub fn check_island_workspaces(project: &Project) -> Result<(), Error> {
+    for workspace in &project.workspaces {
+        let islands = project.config.settings.unstable_islands.iter()
+            .filter(|(_, island)| is_island_workspace(island, workspace))
+            .map(|(island_id, _)| island_id.clone())
+            .collect::<Vec<_>>();
+
+        if islands.len() > 1 {
+            return Err(Error::WorkspaceInMultipleIslands {
+                ident: workspace.name.clone(),
+                islands,
+            });
+        }
+
+        if islands.is_empty() && workspace.ecosystem != EcosystemName::DEFAULT {
+            return Err(Error::WorkspaceOutsideIslands(workspace.name.clone(), workspace.ecosystem));
+        }
+    }
+
+    Ok(())
+}
+
+/// Builds the islands of the project from its settings, making sure they can
+/// install their workspaces. The ecosystem of an island is the one its linker
+/// installs, and its workspaces are those of this ecosystem that its patterns
+/// match: a pattern can match workspaces of other ecosystems as well (`*`),
+/// but not only them.
+pub fn resolve_islands(project: &Project, config_islands: &BTreeMap<String, zpm_config::IslandDefinition>) -> Result<Vec<ResolvedIsland>, Error> {
+    let workspaces
+        = &project.workspaces;
+
+    check_island_workspaces(project)?;
+
+    let mut resolved
+        = Vec::new();
 
     for (island_id, island_def) in config_islands {
-        let mut workspace_idents = BTreeSet::new();
-        let mut root_descriptors = BTreeSet::new();
+        let ecosystem
+            = linker::island_linker_ecosystem(island_def.linker.value);
 
-        for workspace in workspaces {
-            let matches = island_def.workspaces.iter().any(|glob| glob.value.check(&workspace.name));
+        for glob in &island_def.workspaces {
+            let mut matches = workspaces.iter()
+                .filter(|workspace| glob.value.check(&workspace.name))
+                .peekable();
 
-            if matches {
-                // Check for duplicate membership
-                if let Some(existing_island) = workspace_to_island.get(&workspace.name) {
-                    return Err(Error::WorkspaceInMultipleIslands {
-                        ident: workspace.name.clone(),
-                        islands: vec![existing_island.clone(), island_id.clone()],
-                    });
-                }
-
-                workspace_to_island.insert(workspace.name.clone(), island_id.clone());
-                workspace_idents.insert(workspace.name.clone());
-                root_descriptors.insert(workspace.descriptor());
+            if matches.peek().is_some() && matches.all(|workspace| workspace.ecosystem != ecosystem) {
+                return Err(Error::IslandPatternWithoutWorkspaces {
+                    island_id: island_id.clone(),
+                    pattern: glob.value.to_file_string(),
+                    ecosystem,
+                    hint: match ecosystem {
+                        EcosystemName::Pypi => " (the Python workspaces set `\"ecosystem\": \"pypi\"` in their package.json)",
+                        _ => "",
+                    },
+                });
             }
         }
 
-        if workspace_idents.is_empty() {
+        let island_workspaces = workspaces.iter()
+            .filter(|workspace| workspace.island.as_ref() == Some(island_id))
+            .collect::<Vec<_>>();
+
+        if island_workspaces.is_empty() {
             return Err(Error::EmptyIsland(island_id.clone()));
         }
 
+        let crates = match ecosystem {
+            EcosystemName::Cargo => Some(describe_island_crates(&project.project_cwd, project.cargo_workspace(island_id)?.clone(), &island_workspaces)?),
+            _ => None,
+        };
+
         resolved.push(ResolvedIsland {
             id: island_id.clone(),
-            workspace_idents,
-            root_descriptors,
+            workspace_idents: island_workspaces.iter().map(|workspace| workspace.name.clone()).collect(),
+            root_descriptors: island_workspaces.iter().map(|workspace| workspace.descriptor()).collect(),
             linker: island_def.linker.value,
+            ecosystem,
+            crates,
             engine_python_version: None,
         });
     }
 
     Ok(resolved)
+}
+
+/// The Cargo islands of a project, for the commands needing to know more
+/// about its crates than their workspaces tell.
+pub fn resolve_cargo_islands(project: &Project) -> Result<Vec<ResolvedIsland>, Error> {
+    let definitions = project.config.settings.unstable_islands.iter()
+        .filter(|(_, definition)| definition.linker.value == zpm_config::IslandLinker::Cargo)
+        .map(|(island_id, definition)| (island_id.clone(), definition.clone()))
+        .collect();
+
+    resolve_islands(project, &definitions)
+}
+
+/// The islands with a `.python-version` of their own resolve their PyPI
+/// packages for it, so its version must be known before anything else.
+pub async fn resolve_island_engines(ctx: &InstallContext<'_>, lockfile: &Lockfile, islands: &mut [ResolvedIsland]) -> Result<(), Error> {
+    let Some(project) = ctx.project else {
+        return Ok(());
+    };
+
+    for island in islands {
+        let Some(range) = project.island_engines.get(&island.id).and_then(|engines| engines.python.as_ref()) else {
+            continue;
+        };
+
+        island.engine_python_version
+            = crate::builtins::python::resolve_island_python_version(ctx, lockfile, &island.id, range).await?;
+    }
+
+    Ok(())
 }
 
 /// Resolve a single island's dependency graph.
@@ -96,21 +179,26 @@ pub async fn resolve_island(
     ctx: &InstallContext<'_>,
     lockfile: &Lockfile,
 ) -> Result<IslandResolutionResult, Error> {
-    // Phase 2: Build locked_versions map (preferred locators from lockfile,
-    // or from the uv.lock the island was imported from)
+    // Phase 2: Build locked_versions map (preferred locators from lockfile)
     let mut locked_versions = build_locked_versions(island, lockfile);
 
-    // The seed fills the gaps of the lockfile rather than only replacing a
-    // missing one: packages added since the last install (say, new extras
-    // requested from the workspace) keep the version uv had locked instead
-    // of jumping to the latest release
-    for (ident, locator) in seed_locked_versions(ctx, island) {
-        locked_versions.entry(IslandPackageKey::new(ident)).or_insert(locator);
+    // The versions of the lockfile a project is imported from fill the gaps
+    // of ours rather than only replacing a missing one: importing a project
+    // again (say, with its extras this time) keeps the versions that were
+    // locked for the packages our lockfile doesn't have yet
+    for locator in ctx.island_enforced_versions.get(&island.id).into_iter().flatten() {
+        locked_versions.lock(locator);
     }
 
     // Phase 3: Build root_deps (workspace singletons) and workspace_deps
     let project = ctx.project
         .expect("Project is required for island resolution");
+
+    let island_ctx
+        = island_context(ctx, island);
+
+    let mut declared_dependencies
+        = BTreeMap::new();
 
     let mut root_deps: BTreeMap<IslandPackage, IslandVersionSet> = BTreeMap::new();
     let mut workspace_deps: BTreeMap<Ident, BTreeMap<Ident, Descriptor>> = BTreeMap::new();
@@ -127,7 +215,7 @@ pub async fn resolve_island(
                 ident: workspace.name.clone(),
             }.into(),
         );
-        let ws_version = IslandVersion(ws_locator);
+        let ws_version = IslandVersion(ws_locator.clone());
 
         // Root depends on each workspace as an exact singleton
         root_deps.insert(
@@ -135,15 +223,25 @@ pub async fn resolve_island(
             IslandVersionSet::exact_singleton(ws_version),
         );
 
+        // Cargo locks everything its crates may depend on, whatever is
+        // about to be built
+        let Some(manifest) = workspace.package_json() else {
+            let crates = island.crates.as_ref()
+                .expect("Assertion failed: The crates should be in a Cargo island");
+
+            workspace_deps.insert(workspace.name.clone(), crates.dependencies[&workspace.name].clone());
+            continue;
+        };
+
         // Collect this workspace's dependencies for the provider
         let mut deps: BTreeMap<Ident, Descriptor> = BTreeMap::new();
 
-        for (ident, descriptor) in &workspace.manifest.remote.dependencies {
+        for (ident, descriptor) in &manifest.remote.dependencies {
             deps.insert(ident.clone(), descriptor.clone());
         }
 
         if !ctx.prune_dev_dependencies {
-            for (ident, descriptor) in &workspace.manifest.dev_dependencies {
+            for (ident, descriptor) in &manifest.dev_dependencies {
                 deps.insert(ident.clone(), descriptor.clone());
             }
 
@@ -153,7 +251,7 @@ pub async fn resolve_island(
             if let Some(engines) = project.island_engines.get(&island.id) {
                 for descriptor in engines.descriptors() {
                     let is_declared
-                        = workspace.manifest.iter_hard_dependencies().any(|dependency| dependency.ident == &descriptor.ident);
+                        = manifest.iter_hard_dependencies().any(|dependency| dependency.ident == &descriptor.ident);
 
                     if !is_declared {
                         deps.insert(descriptor.ident.clone(), descriptor);
@@ -162,21 +260,30 @@ pub async fn resolve_island(
             }
         }
 
-        workspace_deps.insert(workspace.name.clone(), deps);
+        workspace_deps.insert(workspace.name.clone(), normalize_workspace_dependencies(&island_ctx, workspace, &deps)?);
+        declared_dependencies.insert(ws_locator, deps);
     }
 
     // Phase 1: lockfile fast path. The island is reused as-is when none of
     // its inputs changed since it was locked.
-    let island_ctx
-        = island_context(ctx, island);
-
     let foreign_deps
-        = foreign_workspace_deps(project, &island_ctx, &workspace_deps);
+        = foreign_workspace_deps(project, &island_ctx, &workspace_deps)?;
 
     let input_hash
         = island_input_hash(&island_ctx, island, &workspace_deps, &foreign_deps);
 
-    let is_locked = lockfile.island_hashes.get(&island.id)
+    // The commands refreshing some packages (`yarn up -R`) want them to be
+    // resolved again even though nothing else changed
+    let refreshed_idents = lockfile.islands.get(&island.id).into_iter()
+        .flat_map(|locked_island| locked_island.resolutions.iter())
+        .filter(|(descriptor, _)| matches!(ctx.enforced_resolutions.get(descriptor), Some(None)))
+        .map(|(_, locator)| locator.ident.clone())
+        .collect::<BTreeSet<_>>();
+
+    locked_versions.packages.retain(|key, _| !refreshed_idents.contains(&key.ident));
+    locked_versions.slots.retain(|choice, _| !refreshed_idents.contains(&choice.ident));
+
+    let is_locked = refreshed_idents.is_empty() && lockfile.island_hashes.get(&island.id)
         .is_some_and(|locked_hash| is_locked_island_hash(locked_hash, &input_hash));
 
     if !ctx.refresh_lockfile && is_locked {
@@ -185,6 +292,14 @@ pub async fn resolve_island(
                 = locked_island.resolutions.values().all(|locator| locked_island.packages.contains_key(locator));
 
             if has_all_packages {
+                if ctx.check_resolutions {
+                    for (descriptor, locator) in &locked_island.resolutions {
+                        with_context_result(ReportContext::Descriptor(descriptor.clone()), async {
+                            verify_resolution_consistency(descriptor, locator)
+                        }).await?;
+                    }
+                }
+
                 let mut result
                     = island_result_from_lockfile(&island.id, locked_island)?;
 
@@ -209,7 +324,7 @@ pub async fn resolve_island(
                     let descriptor = Descriptor::new(ident.clone(), zpm_primitives::WorkspaceMagicRange {magic: zpm_semver::RangeKind::Caret}.into());
 
                     for dependency in deps.values() {
-                        if dependency.range.is_workspace() || project.try_workspace_by_descriptor(dependency).ok().flatten().is_some() {
+                        if dependency.range.is_workspace() || workspace_dependency(project, dependency).is_some() {
                             result.descriptor_to_locator.insert(dependency.clone(), Locator::new(dependency.ident.clone(), WorkspaceIdentReference {ident: dependency.ident.clone()}.into()));
                             workspace_queue.push(dependency.ident.clone());
                         }
@@ -228,6 +343,7 @@ pub async fn resolve_island(
                 // solved again, from the versions it locked.
                 if has_all_dependencies(&result) {
                     result.input_hash = Some(input_hash);
+                    result.declared_dependencies = declared_dependencies;
                     return Ok(result);
                 }
             }
@@ -258,6 +374,11 @@ pub async fn resolve_island(
 
     let workspace_deps_for_provider = workspace_deps.clone();
 
+    let workspace_requirements = island.crates.iter()
+        .flat_map(|crates| crates.summaries.iter())
+        .map(|(ident, summary)| (ident.clone(), (EcosystemName::Cargo, summary.requirements(&summary.all_features()))))
+        .collect();
+
     let (solution, resolution_cache, extra_resolution_cache) = tokio::task::spawn_blocking(move || {
         let provider = IslandDependencyProvider::new(
             island_id.clone(),
@@ -267,6 +388,7 @@ pub async fn resolve_island(
             root_deps,
             ctx_static,
             workspace_deps_for_provider,
+            workspace_requirements,
         );
 
         let root_locator = Locator::new(
@@ -285,7 +407,7 @@ pub async fn resolve_island(
         // See uv's resolver for reference:
         //   https://github.com/astral-sh/uv/blob/main/crates/uv-resolver/src/resolver/mod.rs
         let result = pubgrub::resolve(&provider, IslandPackage::Root, root_version)
-            .map_err(|e| handle_pubgrub_error(&island_id, e));
+            .map_err(|e| handle_pubgrub_error(&island_id, e, &provider.missing_packages.borrow()));
 
         // Extract cached resolutions before provider is dropped
         let cache = provider.resolution_cache.into_inner();
@@ -305,16 +427,24 @@ pub async fn resolve_island(
         = workspace_deps.clone();
 
     for workspace in &project.workspaces {
-        all_workspace_deps.entry(workspace.name.clone())
-            .or_insert_with(|| foreign_dependencies(ctx, workspace));
+        if all_workspace_deps.contains_key(&workspace.name) {
+            continue;
+        }
+
+        // Those that fail aren't part of the solution, or the solver would
+        // have failed on them
+        if let Ok(deps) = foreign_dependencies(ctx, workspace) {
+            all_workspace_deps.insert(workspace.name.clone(), deps);
+        }
     }
 
     let mut result
-        = convert_solution(&island.id, solution, &resolution_cache, &extra_resolution_cache, &all_workspace_deps)?;
+        = convert_solution(ctx, &island.id, solution, &resolution_cache, &extra_resolution_cache, &all_workspace_deps).await?;
 
     resolve_variants(ctx, &mut result).await?;
 
     result.input_hash = Some(input_hash);
+    result.declared_dependencies = declared_dependencies;
 
     Ok(result)
 }
@@ -355,18 +485,54 @@ fn is_locked_island_hash(locked_hash: &zpm_utils::Hash64, input_hash: &zpm_utils
 /// none when the island leaves it to its own tree (cf
 /// `InstallContext::leaf_workspaces`), its regular dependencies otherwise
 /// (never its development ones, as for uv's editable path dependencies).
-fn foreign_dependencies(ctx: &InstallContext<'_>, workspace: &Workspace) -> BTreeMap<Ident, Descriptor> {
-    match ctx.leaf_workspaces.contains(&workspace.name) {
-        true => BTreeMap::new(),
-        false => workspace.manifest.remote.dependencies.clone(),
+pub fn foreign_dependencies(ctx: &InstallContext<'_>, workspace: &Workspace) -> Result<BTreeMap<Ident, Descriptor>, Error> {
+    // What the crates depend on is up to their island
+    let Some(manifest) = workspace.package_json().filter(|_| !ctx.leaf_workspaces.contains(&workspace.name)) else {
+        return Ok(BTreeMap::new());
+    };
+
+    normalize_workspace_dependencies(ctx, workspace, &manifest.remote.dependencies)
+}
+
+/// Registry packages have the rules of the project applied to their
+/// dependencies when they're resolved; workspaces are read straight from
+/// their manifests, so it's done here. Like uv's override-dependencies, the
+/// overrides of the island replace the requirements of local projects too
+/// (for example the range a path dependency declares).
+fn normalize_workspace_dependencies(ctx: &InstallContext<'_>, workspace: &Workspace, dependencies: &BTreeMap<Ident, Descriptor>) -> Result<BTreeMap<Ident, Descriptor>, Error> {
+    let locator
+        = Locator::new(workspace.name.clone(), WorkspaceIdentReference {ident: workspace.name.clone()}.into());
+
+    let mut resolution
+        = Resolution::new_empty(locator, zpm_semver::Version::new());
+
+    resolution.dependencies = dependencies.clone();
+
+    let (dependencies, _, _)
+        = normalize_resolutions(ctx, &resolution)?;
+
+    Ok(dependencies)
+}
+
+/// The workspace a dependency leads to. The solver takes the packages of
+/// the ranges it picks a version for from their registry, even when the
+/// project has a workspace that could do.
+fn workspace_dependency<'a>(project: &'a Project, dependency: &Descriptor) -> Option<&'a Workspace> {
+    let is_solved = EcosystemRange::of(&dependency.range)
+        .is_some_and(|range| range.version_set().is_some());
+
+    if is_solved {
+        return None;
     }
+
+    project.try_workspace_by_descriptor(dependency).ok().flatten()
 }
 
 /// The workspaces of other trees an island reaches through the dependencies
 /// on workspaces, starting from its own workspaces (whose dependencies are
 /// the given ones), with what the island resolves for each of them (cf
 /// `foreign_dependencies`).
-fn foreign_workspace_deps(project: &Project, ctx: &InstallContext<'_>, workspace_deps: &BTreeMap<Ident, BTreeMap<Ident, Descriptor>>) -> BTreeMap<Ident, BTreeMap<Ident, Descriptor>> {
+fn foreign_workspace_deps(project: &Project, ctx: &InstallContext<'_>, workspace_deps: &BTreeMap<Ident, BTreeMap<Ident, Descriptor>>) -> Result<BTreeMap<Ident, BTreeMap<Ident, Descriptor>>, Error> {
     let mut foreign_deps
         = BTreeMap::new();
 
@@ -375,7 +541,7 @@ fn foreign_workspace_deps(project: &Project, ctx: &InstallContext<'_>, workspace
         .collect::<Vec<_>>();
 
     while let Some(dependency) = queue.pop() {
-        let Some(workspace) = project.try_workspace_by_descriptor(&dependency).ok().flatten() else {
+        let Some(workspace) = workspace_dependency(project, &dependency) else {
             continue;
         };
 
@@ -384,13 +550,13 @@ fn foreign_workspace_deps(project: &Project, ctx: &InstallContext<'_>, workspace
         }
 
         let deps
-            = foreign_dependencies(ctx, workspace);
+            = foreign_dependencies(ctx, workspace)?;
 
         queue.extend(deps.values().cloned());
         foreign_deps.insert(workspace.name.clone(), deps);
     }
 
-    foreign_deps
+    Ok(foreign_deps)
 }
 
 /// Hash of everything an island's resolution depends on, besides the
@@ -461,7 +627,9 @@ fn island_input_hash(ctx: &InstallContext<'_>, island: &ResolvedIsland, workspac
 ///   PyPI);
 /// - the `resolutions` of the island's workspaces apply to the island (on
 ///   top of the root workspace's), which lets each Python project keep its
-///   own overrides (uv's `override-dependencies`);
+///   own overrides (uv's `override-dependencies`). The crates have no use
+///   for them: they name packages of other registries, and Cargo refuses
+///   the versions its manifests don't ask for;
 /// - the islands linked with Node.js leave the dependencies of the
 ///   workspaces of other trees to those trees.
 fn island_context<'a>(ctx: &InstallContext<'a>, island: &ResolvedIsland) -> InstallContext<'a> {
@@ -487,13 +655,21 @@ fn island_context<'a>(ctx: &InstallContext<'a>, island: &ResolvedIsland) -> Inst
             .collect(),
     };
 
+    if island.ecosystem == EcosystemName::Cargo {
+        island_ctx.dependency_overrides = Default::default();
+        island_ctx.package_extensions = Default::default();
+
+        return island_ctx;
+    }
+
     let root_ident
         = project.root_workspace().name.clone();
 
     let island_overrides
         = project.workspaces.iter()
             .filter(|workspace| workspace.name != root_ident && island.workspace_idents.contains(&workspace.name))
-            .flat_map(|workspace| workspace.manifest.resolutions.to_rules())
+            .filter_map(|workspace| workspace.package_json())
+            .flat_map(|manifest| manifest.resolutions.to_rules())
             .collect::<Vec<_>>();
 
     if !island_overrides.is_empty() {
@@ -579,73 +755,26 @@ fn island_result_from_lockfile(
         input_hash: None,
         descriptor_to_locator: locked_island.resolutions.clone(),
         normalized_resolutions,
+        declared_dependencies: BTreeMap::new(),
     })
-}
-
-/// Reads the versions pinned by the island's seed uv.lock (`pypiSeedLockfile`)
-/// as preferred versions. Only registry packages are taken into account.
-fn seed_locked_versions(ctx: &InstallContext<'_>, island: &ResolvedIsland) -> BTreeMap<Ident, Locator> {
-    let mut locked
-        = BTreeMap::new();
-
-    let Some(project) = ctx.project else {
-        return locked;
-    };
-
-    let Some(seed) = project.config.settings.unstable_islands.get(&island.id).and_then(|definition| definition.pypi_seed_lockfile.value.clone()) else {
-        return locked;
-    };
-
-    let Ok(text) = project.project_cwd.with_join_str(&seed).fs_read_text() else {
-        return locked;
-    };
-
-    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
-        return locked;
-    };
-
-    let Some(packages) = document.get("package").and_then(|packages| packages.as_array_of_tables()) else {
-        return locked;
-    };
-
-    for package in packages.iter() {
-        let is_registry
-            = package.get("source").and_then(|source| source.as_inline_table()).map_or(false, |source| source.contains_key("registry"));
-
-        if !is_registry {
-            continue;
-        }
-
-        let (Some(name), Some(version)) = (package.get("name").and_then(|v| v.as_str()), package.get("version").and_then(|v| v.as_str())) else {
-            continue;
-        };
-
-        let Ok(ident) = Ident::from_file_string(&zpm_primitives::canonicalize_pypi_name(name)) else {
-            continue;
-        };
-
-        let Ok(version) = zpm_primitives::PypiVersion::from_file_string(version) else {
-            continue;
-        };
-
-        // A package can appear multiple times in forked uv locks; the first
-        // (highest Python) entry wins
-        locked.entry(ident.clone()).or_insert_with(|| Locator::new(ident, zpm_primitives::PypiShorthandReference {version, url: None}.into()));
-    }
-
-    locked
 }
 
 /// Extract locked locators from the previous lockfile's island data.
 fn build_locked_versions(
     island: &ResolvedIsland,
     lockfile: &Lockfile,
-) -> BTreeMap<IslandPackageKey, Locator> {
-    let mut locked = BTreeMap::new();
+) -> LockedVersions {
+    let mut locked = LockedVersions::default();
 
     if let Some(locked_island) = lockfile.islands.get(&island.id) {
-        for locator in locked_island.resolutions.values() {
-            locked.entry(IslandPackageKey::new(locator.ident.clone())).or_insert_with(|| locator.clone());
+        for (descriptor, locator) in &locked_island.resolutions {
+            let key
+                = locked.lock(locator);
+
+            // The ranges spanning several slots stick to the one they used
+            if let Some(DependencySlot::Choice(choice)) = EcosystemRange::of(&descriptor.range).map(|range| range.dependency_slot(&descriptor.ident)) {
+                locked.slots.insert(choice, key.slot);
+            }
         }
     }
 
@@ -653,7 +782,13 @@ fn build_locked_versions(
 }
 
 /// Convert pubgrub solution into the ZPM resolution data structures.
-fn convert_solution(
+///
+/// The solution has a package for each slot of the packages (cf
+/// `Ecosystem::slot`), and their features apart. Each ecosystem tells what
+/// its packages depend on given the features that got enabled, and which
+/// package each of their dependencies leads to.
+async fn convert_solution(
+    ctx: &InstallContext<'_>,
     island_id: &str,
     solution: pubgrub::SelectedDependencies<IslandDependencyProvider<'_>>,
     resolution_cache: &BTreeMap<Locator, Resolution>,
@@ -662,119 +797,99 @@ fn convert_solution(
 ) -> Result<IslandResolutionResult, Error> {
     let mut descriptor_to_locator = BTreeMap::new();
     let mut normalized_resolutions = BTreeMap::new();
-    let mut ident_to_locator = BTreeMap::new();
-    let mut extra_resolutions = Vec::new();
 
-    for (package, island_version) in &solution {
-        // Skip the virtual root
-        let ident = match package {
-            IslandPackage::Root => continue,
-            IslandPackage::Named(key) => &key.ident,
-            IslandPackage::ExtraProxy { .. } => continue,
-            IslandPackage::ExtraFeature { key, extra } => {
-                let raw_locator = island_version.0.clone();
+    let mut versions = BTreeMap::new();
+    let mut features: BTreeMap<IslandPackageKey, BTreeSet<String>> = BTreeMap::new();
+    let mut slots = BTreeMap::new();
 
-                if let Some(resolution) = extra_resolution_cache.get(&(raw_locator.clone(), extra.clone())) {
-                    extra_resolutions.push((key.ident.clone(), raw_locator, resolution.clone()));
-                }
+    for (package, island_version) in solution {
+        match package {
+            IslandPackage::Named(key) => {
+                versions.insert(key, island_version.0);
+            },
 
-                continue;
-            }
-        };
+            IslandPackage::ExtraFeature {key, extra} => {
+                features.entry(key).or_default().insert(extra);
+            },
 
+            IslandPackage::SlotChoice(choice) => {
+                let slot
+                    = EcosystemName::of_dependent(&island_version.0).slot(&island_version);
+
+                slots.insert(choice, slot);
+            },
+
+            IslandPackage::Root
+            | IslandPackage::ExtraProxy { .. }
+            | IslandPackage::SlotChoiceFeature { .. }
+            | IslandPackage::Exclusive(_) => {},
+        }
+    }
+
+    let mut key_to_locator
+        = BTreeMap::new();
+
+    for (key, raw_locator) in versions {
         // Workspace packages: include them with their dependencies so the
         // tree resolver (and later the WorkTree) can look them up.
-        if island_version.0.reference.is_workspace_reference() {
-            let locator = island_version.0.clone();
-            let descriptor = Descriptor::new(ident.clone(), zpm_primitives::WorkspaceMagicRange {
+        if raw_locator.reference.is_workspace_reference() {
+            let descriptor = Descriptor::new(key.ident.clone(), zpm_primitives::WorkspaceMagicRange {
                 magic: zpm_semver::RangeKind::Caret,
             }.into());
 
-            let mut resolution = Resolution::new_empty(locator.clone(), zpm_semver::Version::default());
+            let mut resolution = Resolution::new_empty(raw_locator.clone(), zpm_semver::Version::default());
 
             // Populate the workspace resolution's dependencies from the
             // workspace manifest deps that were passed to the provider.
-            if let Some(deps) = workspace_deps.get(ident) {
+            if let Some(deps) = workspace_deps.get(&key.ident) {
                 resolution.dependencies = deps.clone();
             }
 
-            ident_to_locator.insert(ident.clone(), locator.clone());
-            descriptor_to_locator.insert(descriptor, locator.clone());
-            normalized_resolutions.insert(locator, resolution);
+            descriptor_to_locator.insert(descriptor, raw_locator.clone());
+            normalized_resolutions.insert(raw_locator.clone(), resolution);
+            key_to_locator.insert(key, raw_locator);
             continue;
         }
 
-        let raw_locator = island_version.0.clone();
+        let package_features
+            = features.remove(&key).unwrap_or_default();
 
-        // Extract semver version from npm references, if applicable.
-        let npm_version = match &raw_locator.reference {
-            Reference::Shorthand(params) => Some(params.version.clone()),
-            Reference::Registry(params) => Some(params.version.clone()),
-            _ => None,
+        let solved = SolvedPackage {
+            resolution: resolution_cache.get(&raw_locator).cloned(),
+            feature_resolutions: package_features.iter()
+                .filter_map(|feature| extra_resolution_cache.get(&(raw_locator.clone(), feature.clone())).cloned())
+                .collect(),
+            features: package_features,
         };
 
-        let (locator, descriptor, version) = if let Some(version) = npm_version {
-            // npm packages: normalize RegistryReference → ShorthandReference
-            // and create a semver descriptor.
-            let locator = Locator::new(ident.clone(), ShorthandReference {
-                version: version.clone(),
-            }.into());
+        let (solved_locator, resolution) = match EcosystemReference::of(&raw_locator) {
+            Some(reference) => {
+                let solved_locator
+                    = reference.solved_locator(&raw_locator);
+                let resolution
+                    = reference.solved_resolution(ctx, &solved_locator, solved).await?;
 
-            let descriptor = Descriptor::new_semver(ident.clone(), &format!("npm:{}", zpm_utils::ToFileString::to_file_string(&version)))
-                .unwrap_or_else(|_| {
-                    Descriptor::new(ident.clone(), zpm_primitives::AnonymousSemverRange {
-                        range: zpm_semver::Range::exact(version.clone()),
-                    }.into())
-                });
+                (solved_locator, resolution)
+            },
 
-            (locator, descriptor, version)
-        } else {
-            // Non-npm packages (link, portal, folder, tarball, url, etc.):
-            // use the locator as-is and create a descriptor from the
-            // reference's file string representation.
-            let locator = raw_locator.clone();
+            // Non-registry packages (link, portal, folder, tarball, url,
+            // etc.) are recorded as they are
+            None => {
+                let solved_locator
+                    = SolvedLocator::as_is(&raw_locator);
+                let resolution
+                    = solved.into_resolution(&solved_locator)?;
 
-            let range_str = zpm_utils::ToFileString::to_file_string(&locator.reference);
-            let range = zpm_primitives::Range::from_file_string(&range_str)
-                .unwrap_or_else(|_| zpm_primitives::AnonymousSemverRange {
-                    range: zpm_semver::Range::any(),
-                }.into());
-            let descriptor = Descriptor::new(ident.clone(), range);
-
-            (locator, descriptor, zpm_semver::Version::default())
+                (solved_locator, resolution)
+            },
         };
 
-        // Use cached resolution from the provider if available,
-        // otherwise create an empty one as fallback.
-        let resolution = resolution_cache.get(&raw_locator)
-            .cloned()
-            .map(|mut res| {
-                // Normalize the locator in the cached resolution
-                res.locator = locator.clone();
-                res
-            })
-            .unwrap_or_else(|| Resolution::new_empty(locator.clone(), version));
-
-        ident_to_locator.insert(ident.clone(), locator.clone());
-        descriptor_to_locator.insert(descriptor, locator.clone());
-        normalized_resolutions.insert(locator, resolution);
-    }
-
-    for (ident, _, extra_resolution) in extra_resolutions {
-        if let Some(base_locator) = ident_to_locator.get(&ident) {
-            if let Some(base_resolution) = normalized_resolutions.get_mut(base_locator) {
-                for (dep_ident, extra_descriptor) in extra_resolution.dependencies {
-                    match base_resolution.dependencies.get_mut(&dep_ident) {
-                        Some(base_descriptor) => {
-                            crate::resolvers::pypi::merge_dependency_descriptor(base_descriptor, extra_descriptor)?;
-                        },
-                        None => {
-                            base_resolution.dependencies.insert(dep_ident, extra_descriptor);
-                        },
-                    }
-                }
-            }
+        if let Some(descriptor) = solved_locator.descriptor {
+            descriptor_to_locator.insert(descriptor, solved_locator.locator.clone());
         }
+
+        normalized_resolutions.insert(solved_locator.locator.clone(), resolution);
+        key_to_locator.insert(key, solved_locator.locator);
     }
 
     // Second pass: add descriptor-to-locator mappings for transitive
@@ -783,7 +898,20 @@ fn convert_solution(
     // that appear in a package's resolution.dependencies.
     for resolution in normalized_resolutions.values() {
         for (dep_ident, dep_descriptor) in &resolution.dependencies {
-            if let Some(dep_locator) = ident_to_locator.get(dep_ident) {
+            let dependency_slot = EcosystemRange::of(&dep_descriptor.range)
+                .map(|range| range.dependency_slot(dep_ident))
+                .unwrap_or_else(|| DependencySlot::Package(IslandPackageKey::new(dep_ident.clone())));
+
+            let key = match dependency_slot {
+                DependencySlot::Package(key) => Some(key),
+
+                DependencySlot::Choice(choice) => slots.get(&choice).map(|slot| IslandPackageKey {
+                    ident: choice.ident.clone(),
+                    slot: slot.clone(),
+                }),
+            };
+
+            if let Some(dep_locator) = key.and_then(|key| key_to_locator.get(&key)) {
                 descriptor_to_locator
                     .entry(dep_descriptor.clone())
                     .or_insert_with(|| dep_locator.clone());
@@ -796,15 +924,62 @@ fn convert_solution(
         input_hash: None,
         descriptor_to_locator,
         normalized_resolutions,
+        declared_dependencies: BTreeMap::new(),
     })
+}
+
+/// The dependencies, among those a failure is about, that no version of the
+/// package matches; whatever else the island has doesn't matter for them.
+fn find_unmatched_dependencies(tree: &pubgrub::DerivationTree<IslandPackage, IslandVersionSet, String>) -> BTreeSet<(Option<Ident>, String)> {
+    let mut queue
+        = vec![tree];
+    let mut seen
+        = HashSet::new();
+
+    let mut dependencies
+        = Vec::new();
+    let mut missing_versions
+        = Vec::new();
+
+    while let Some(tree) = queue.pop() {
+        match tree {
+            pubgrub::DerivationTree::External(pubgrub::External::FromDependencyOf(_, _, package, versions)) => {
+                dependencies.push((package, versions));
+            },
+
+            pubgrub::DerivationTree::External(pubgrub::External::NoVersions(package, versions)) => {
+                missing_versions.push((package, versions));
+            },
+
+            pubgrub::DerivationTree::External(_) => {},
+
+            // The causes are shared between the branches of the tree
+            pubgrub::DerivationTree::Derived(derived) => {
+                for cause in [&derived.cause1, &derived.cause2] {
+                    if seen.insert(std::sync::Arc::as_ptr(cause)) {
+                        queue.push(cause);
+                    }
+                }
+            },
+        }
+    }
+
+    dependencies.into_iter()
+        .filter(|(package, versions)| missing_versions.iter().any(|(missing_package, missing_versions)| package == missing_package && versions.subset_of(missing_versions)))
+        .map(|(package, versions)| (package.ident().cloned(), format!("{} {}", package, versions)))
+        .collect()
 }
 
 fn handle_pubgrub_error(
     island_id: &str,
     error: pubgrub::PubGrubError<IslandDependencyProvider<'_>>,
+    missing_packages: &BTreeMap<Ident, String>,
 ) -> Error {
     let message = match error {
         pubgrub::PubGrubError::NoSolution(mut derivation_tree) => {
+            let unmatched_dependencies
+                = find_unmatched_dependencies(&derivation_tree);
+
             derivation_tree.collapse_no_versions();
             let report = pubgrub::DefaultStringReporter::report(&derivation_tree);
 
@@ -814,7 +989,15 @@ fn handle_pubgrub_error(
                 .collect::<Vec<_>>()
                 .join("\n");
 
-            format!("No solution found.\n\n{}", preview)
+            // That's what the reports are the least clear about
+            let hints = unmatched_dependencies.into_iter()
+                .map(|(ident, dependency)| match ident.and_then(|ident| missing_packages.get(&ident)) {
+                    Some(reason) => format!("\n\nNo version of {} can be used: {}.", dependency, reason),
+                    None => format!("\n\nNo version of {} can be used; it may not exist, be yanked, or be too recent.", dependency),
+                })
+                .collect::<String>();
+
+            format!("No solution found.\n\n{}{}", preview, hints)
         }
 
         pubgrub::PubGrubError::ErrorChoosingVersion {

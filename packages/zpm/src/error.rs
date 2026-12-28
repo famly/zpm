@@ -1,6 +1,7 @@
 use std::{future::Future, sync::Arc};
 
 use zpm_primitives::{Descriptor, Ident, Locator, Range};
+use crate::ecosystems::EcosystemExt;
 use zpm_utils::{DataType, Path, ToHumanString};
 use tokio::task::JoinError;
 
@@ -197,6 +198,9 @@ pub enum Error {
     #[error("Some dependencies aren't sorted alphabetically in {}. Installs sort them, which is explicitly forbidden here; run {} without {} and commit the result.", .0, DataType::Code.colorize("yarn install"), DataType::Code.colorize("--immutable"))]
     ImmutablePackageManifest(String),
 
+    #[error("The members of the Cargo workspace in {} aren't the workspaces of the project. Installs update them, which is explicitly forbidden here; run {} without {} and commit the result.", .0.to_print_string(), DataType::Code.colorize("yarn install"), DataType::Code.colorize("--immutable"))]
+    ImmutableCargoWorkspace(Path),
+
     #[error("Git returned an error when attempting to autofix the lockfile: {0}")]
     LockfileAutofixGitError(String),
 
@@ -265,6 +269,12 @@ pub enum Error {
 
     #[error("{} any dependency declared by the workspaces or the workspace profiles of this project", render_patterns(.0, "doesn't match", "don't match"))]
     UnmatchedDependencyPatterns(Vec<String>),
+
+    #[error("{} the dependencies of workspaces of other ecosystems than the selected ones; use the -e,--ecosystem option ({}) to upgrade them", render_patterns(patterns, "only matches", "only match"), ecosystems.iter().map(|ecosystem| DataType::Code.colorize(ecosystem.option_name())).collect::<Vec<_>>().join(", "))]
+    UnmatchedEcosystemPatterns {
+        patterns: Vec<String>,
+        ecosystems: Vec<zpm_primitives::EcosystemName>,
+    },
 
     #[error("{} any entry of the {catalog} catalog", render_patterns(patterns, "doesn't match", "don't match"))]
     UnmatchedCatalogPatterns {
@@ -537,6 +547,9 @@ pub enum Error {
     #[error("Invalid tar file path ({0})")]
     InvalidTarFilePath(String),
 
+    #[error("The package contains paths that only differ by case ({} and {}); they would conflict on case-insensitive filesystems, which macOS and Windows use by default", .0.to_print_string(), .1.to_print_string())]
+    CaseConflictingPaths(Path, Path),
+
     #[error("Missing package manifest")]
     MissingPackageManifest,
 
@@ -764,6 +777,15 @@ pub enum Error {
         second: Path,
     },
 
+    #[error("{} sets {key} to {existing}, but {project} would set it to {value}; remove the {key} line from {} and run the import again", path.to_print_string(), path.to_print_string())]
+    ConflictingImportedSetting {
+        path: Path,
+        key: String,
+        existing: String,
+        value: String,
+        project: String,
+    },
+
     #[error("{} is lazy, but isn't an archive that can be extracted", .0.to_print_string())]
     LazyPackageNotArchive(Locator),
 
@@ -848,6 +870,70 @@ pub enum Error {
     #[error("Missing resolution for descriptor: {0:?}")]
     MissingResolution(Descriptor),
 
+    #[error("Invalid Cargo manifest {}: {}", .0.to_print_string(), .1)]
+    InvalidCargoManifest(Path, String),
+
+    #[error("Yarn can't install what {} depends on: {}", .0.to_print_string(), .1)]
+    UnsupportedCargoManifest(Path, String),
+
+    #[error("The workspace in {} has both a package.json and a Cargo.toml; a workspace is either a package or a crate, so they must be in separate folders", .0.to_print_string())]
+    MixedWorkspaceManifests(Path),
+
+    #[error("The islands {} all use the cargo linker; the crates of a project are a single Cargo workspace, and must thus be in a single island", .0.join(", "))]
+    MultipleCargoIslands(Vec<String>),
+
+    #[error("Invalid ecosystem ({}); expected one of {}", .0, zpm_primitives::EcosystemName::ALL.iter().map(|ecosystem| ecosystem.option_name()).collect::<Vec<_>>().join(", "))]
+    InvalidEcosystem(String),
+
+    #[error("{} isn't a range of the {} packages: {}; name its protocol if it's a package of another registry", .0.to_print_string(), .1.registry_name(), .2)]
+    InvalidBareRange(Descriptor, zpm_primitives::EcosystemName, String),
+
+    #[error("{} is a dependency of a package of {}, which can't install it: {}", .0.to_print_string(), DataType::Code.colorize(.1.as_str()), .2)]
+    UnsupportedLocation(Descriptor, zpm_primitives::EcosystemName, String),
+
+    #[error("{} is used by workspaces of several ecosystems ({}), which would each read its range differently; name the protocol of the registry it's for", .0.to_print_string(), .1.iter().map(|ecosystem| ecosystem.registry_name()).collect::<Vec<_>>().join(", "))]
+    AmbiguousBareRange(Descriptor, Vec<zpm_primitives::EcosystemName>),
+
+    #[error("Can't upgrade the {} crate: {}", .0.to_print_string(), .1)]
+    UnsupportedCrateUpgrade(Ident, String),
+
+    #[error("{} is a crate, which this command doesn't support", .0.to_print_string())]
+    UnsupportedCrateDescriptor(crate::descriptor_loose::LooseDescriptor),
+
+    #[error("The {} workspace is a crate, which this command doesn't support", .0.to_print_string())]
+    UnsupportedCrateWorkspace(Ident),
+
+    #[error("{} is a crate, which only the crates can depend on", .0.to_print_string())]
+    CrateDependencyOfPackage(Descriptor),
+
+    #[error("Can't add {} to {}: {}", .0, .1.to_print_string(), .2)]
+    UnsupportedManifestDependency(String, Path, String),
+
+    #[error("The crate in {} has the same name as the workspace in {}: {}", .2.to_print_string(), .1.to_print_string(), DataType::Code.colorize(.0))]
+    DuplicateCrateName(String, Path, Path),
+
+    #[error("{} is a crate; Yarn doesn't change the versions of the crates, which are in their Cargo.toml", .0.to_print_string())]
+    UnsupportedCrateRelease(Ident),
+
+    #[error("Crate {} isn't in the index", DataType::Code.colorize(.0))]
+    CrateNotFound(String),
+
+    #[error("Crate {} isn't in the index; its name is {}", DataType::Code.colorize(.0), DataType::Code.colorize(.1))]
+    MisspelledCrate(String, String),
+
+    #[error("Version {} of crate {} isn't in the index", DataType::Code.colorize(.1), DataType::Code.colorize(.0))]
+    CrateVersionNotFound(String, String),
+
+    #[error("The Cargo index at {0} can't be read: {1}")]
+    InvalidCargoIndex(String, String),
+
+    // The install reports name the package already
+    #[error("This version of Yarn doesn't support the protocol of this range")]
+    UnsupportedDescriptor(Descriptor),
+
+    #[error("This version of Yarn doesn't support the protocol of this package")]
+    UnsupportedLocator(Locator),
+
     #[error("Island resolution failed for island '{}': {}", .island_id, .message)]
     IslandResolutionFailed {
         island_id: String,
@@ -862,6 +948,15 @@ pub enum Error {
 
     #[error("Island '{}' has no matching workspaces", .0)]
     EmptyIsland(String),
+
+    #[error("The pattern {} of island '{}' only matches workspaces of other ecosystems than {}, which its linker installs{}", DataType::Code.colorize(pattern), island_id, DataType::Code.colorize(ecosystem.as_str()), hint)]
+    IslandPatternWithoutWorkspaces {island_id: String, pattern: String, ecosystem: zpm_primitives::EcosystemName, hint: &'static str},
+
+    #[error("Workspace '{}' is of the {} ecosystem; only an island can install it, the project installing the npm ones", .0.to_print_string(), DataType::Code.colorize(.1.as_str()))]
+    WorkspaceOutsideIslands(Ident, zpm_primitives::EcosystemName),
+
+    #[error("{}: a package.json can't be of the {} ecosystem (its workspace would have to be described by a {})", .0.to_print_string(), DataType::Code.colorize(.1.as_str()), .2)]
+    UnsupportedManifestEcosystem(Path, zpm_primitives::EcosystemName, &'static str),
 
     #[error("This command can only be called within a Yarn Switch context. Please run this command through `yarn` instead of calling the binary directly.")]
     MissingYarnSwitchContext,

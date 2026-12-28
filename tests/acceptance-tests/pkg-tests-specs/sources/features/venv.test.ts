@@ -14,6 +14,8 @@ async function configureVenvIsland(path: PortablePath, workspaces: Array<string>
       },
     },
   });
+
+  await yarn.setWorkspaceEcosystem(path, workspaces, `pypi`);
 }
 
 // Real virtualenvs use lib/python3.X/site-packages
@@ -42,7 +44,7 @@ describe(`Features`, () => {
             name: `island-ws`,
             version: `1.0.0`,
             dependencies: {
-              [`no-deps`]: `1.0.0`,
+              [`no-deps`]: `npm:1.0.0`,
             },
           },
           [`packages/pnp-ws`]: {
@@ -129,7 +131,7 @@ describe(`Features`, () => {
             name: `workspace-a`,
             version: `1.0.0`,
             dependencies: {
-              [`one-fixed-dep`]: `1.0.0`,
+              [`one-fixed-dep`]: `npm:1.0.0`,
             },
           },
         },
@@ -166,7 +168,7 @@ describe(`Features`, () => {
             name: `island-ws`,
             version: `1.0.0`,
             dependencies: {
-              [`no-deps`]: `1.0.0`,
+              [`no-deps`]: `npm:1.0.0`,
             },
           },
           [`packages/pnp-ws`]: {
@@ -214,7 +216,7 @@ describe(`Features`, () => {
               name: `workspace-a`,
               version: `1.0.0`,
               dependencies: {
-                [`pynodeps`]: `1.0.0`,
+                [`pynodeps`]: `npm:1.0.0`,
               },
             },
           },
@@ -245,7 +247,7 @@ describe(`Features`, () => {
               name: `workspace-a`,
               version: `1.0.0`,
               dependencies: {
-                [`pyonefixeddep`]: `1.0.0`,
+                [`pyonefixeddep`]: `npm:1.0.0`,
               },
             },
           },
@@ -282,7 +284,7 @@ describe(`Features`, () => {
               name: `workspace-a`,
               version: `1.0.0`,
               dependencies: {
-                [`pyonerangedep`]: `1.0.0`,
+                [`pyonerangedep`]: `npm:1.0.0`,
               },
             },
           },
@@ -548,7 +550,7 @@ describe(`Features`, () => {
       makeTemporaryEnv(
         {
           dependencies: {
-            [`no-deps`]: `1.0.0`,
+            [`no-deps`]: `npm:1.0.0`,
           },
         },
         async ({path, run}) => {

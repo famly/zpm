@@ -161,6 +161,11 @@ impl Install {
         let refresh_lockfile = self.refresh_lockfile
             || project.config.settings.enable_hardened_mode.value;
 
+        // Held until the end, so that we don't check whether the project is
+        // up-to-date (or sort its manifests) while another command installs it
+        let (_install_lock, _)
+            = project.acquire_install_lock().await?;
+
         let unsorted_manifests
             = find_unsorted_manifests(&project)?;
 
@@ -310,7 +315,7 @@ fn find_unsorted_manifests(project: &project::Project) -> Result<Vec<UnsortedMan
     let mut unsorted_manifests
         = Vec::new();
 
-    for workspace in &project.workspaces {
+    for workspace in project.package_json_workspaces() {
         let manifest_content = workspace.manifest_path()
             .fs_read_prealloc()?;
 

@@ -62,6 +62,7 @@ impl RangeExt for Range {
             Range::RegistryTag(_) |
             Range::PypiSpecifier(_) |
             Range::PypiTag(_) |
+            Range::Cargo(_) |
             Range::JsrSemver(_) |
             Range::JsrTag(_) => {
                 RangeDetails {
@@ -115,6 +116,11 @@ impl RangeExt for Range {
                     // TODO: This shouldn't be transient unless the parent is a workspace
                     transient_resolution: true,
                 }
+            },
+
+            // The package is wherever the range it's qualified with says
+            Range::Qualified(params) => {
+                params.inner.details()
             },
 
             Range::Virtual(_) => {

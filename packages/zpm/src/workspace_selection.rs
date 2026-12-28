@@ -5,6 +5,7 @@ use zpm_primitives::Ident;
 use zpm_utils::Glob;
 
 use crate::{
+    ecosystems::EcosystemOption,
     error::Error,
     git_utils,
     project::{Project, Workspace},
@@ -27,12 +28,14 @@ pub enum FollowedDependencies {
 impl FollowedDependencies {
     /// The workspaces a workspace depends on (through `workspace:` ranges)
     /// for this kind of dependencies.
-    pub fn of(&self, workspace: &Workspace) -> BTreeSet<Ident> {
+    pub fn of(&self, project: &Project, workspace: &Workspace) -> BTreeSet<Ident> {
         let mut dependencies
             = BTreeSet::new();
 
         if matches!(self, FollowedDependencies::All | FollowedDependencies::Prod) {
-            for (ident, descriptor) in workspace.manifest.remote.dependencies.iter() {
+            dependencies.extend(project.crate_dependencies(workspace).map(|dependency| dependency.name.clone()));
+
+            for (ident, descriptor) in workspace.package_json().into_iter().flat_map(|manifest| manifest.remote.dependencies.iter()) {
                 if descriptor.range.is_workspace() {
                     dependencies.insert(ident.clone());
                 }
@@ -40,7 +43,7 @@ impl FollowedDependencies {
         }
 
         if matches!(self, FollowedDependencies::All | FollowedDependencies::Dev) {
-            for (ident, descriptor) in workspace.manifest.dev_dependencies.iter() {
+            for (ident, descriptor) in workspace.package_json().into_iter().flat_map(|manifest| manifest.dev_dependencies.iter()) {
                 if descriptor.range.is_workspace() {
                     dependencies.insert(ident.clone());
                 }
@@ -78,6 +81,9 @@ pub struct WorkspaceSelection<'a> {
     pub exclude: &'a [WorkspaceGlob],
     /// Keep private workspaces (`--private`, on by default)
     pub private: bool,
+    /// Only keep the workspaces of the ecosystems named by these options, or
+    /// of the one of the current workspace if there are none (`-e,--ecosystem`)
+    pub ecosystems: Option<&'a [EcosystemOption]>,
 }
 
 impl<'a> WorkspaceSelection<'a> {
@@ -146,7 +152,7 @@ impl<'a> WorkspaceSelection<'a> {
         if self.worktree {
             let children: BTreeMap<Ident, BTreeSet<Ident>>
                 = project.workspaces.iter()
-                    .filter(|w| !w.manifest.workspaces.packages.is_empty())
+                    .filter(|w| !w.package_json().is_none_or(|manifest| manifest.workspaces.packages.is_empty()))
                     .map(|w| (w.name.clone(), child_workspaces(project, w)))
                     .collect();
 
@@ -159,7 +165,7 @@ impl<'a> WorkspaceSelection<'a> {
         if self.follows_dependencies() || self.follows_dependents() {
             let dependency_map: BTreeMap<Ident, BTreeSet<Ident>>
                 = project.workspaces.iter()
-                    .map(|w| (w.name.clone(), self.followed_dependencies.of(w)))
+                    .map(|w| (w.name.clone(), self.followed_dependencies.of(project, w)))
                     .collect();
 
             // Dependents first, so that dependencies are then followed from
@@ -175,19 +181,23 @@ impl<'a> WorkspaceSelection<'a> {
             }
         }
 
+        let ecosystems = self.ecosystems
+            .map(|requested| project.select_ecosystems(requested));
+
         selection.retain(|ident| {
             let Ok(workspace) = project.workspace_by_ident(ident) else {
                 return false;
             };
 
             self.matches_filters(workspace)
+                && ecosystems.as_ref().is_none_or(|ecosystems| ecosystems.contains(&workspace.ecosystem))
         });
 
         Ok(selection)
     }
 
     fn matches_filters(&self, workspace: &Workspace) -> bool {
-        if !self.private && workspace.manifest.private == Some(true) {
+        if !self.private && workspace.package_json().and_then(|manifest| manifest.private) == Some(true) {
             return false;
         }
 
@@ -203,7 +213,7 @@ impl<'a> WorkspaceSelection<'a> {
 /// way they are discovered when loading the project).
 fn child_workspaces(project: &Project, workspace: &Workspace) -> BTreeSet<Ident> {
     let globs: Vec<(Glob, bool)>
-        = workspace.manifest.workspaces.packages.iter()
+        = workspace.package_json().into_iter().flat_map(|manifest| manifest.workspaces.packages.iter())
             .filter_map(|pattern| {
                 let (pattern, is_positive) = match pattern.strip_prefix('!') {
                     Some(pattern) => (pattern, false),

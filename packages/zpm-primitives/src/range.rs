@@ -6,9 +6,9 @@ use rkyv::Archive;
 use zpm_macro_enum::zpm_enum;
 use zpm_utils::{DataType, Hash64, Path, ToFileString, UrlEncoded};
 
-use crate::{PeerRange, PypiRangeParameters, PypiSpecifierSet, SemverPeerRange};
+use crate::{CargoRangeParameters, CargoRequirement, PeerRange, PypiRangeParameters, PypiSpecifierSet, SemverPeerRange};
 
-use super::{Descriptor, Ident, Registry};
+use super::{Descriptor, EcosystemName, Ident, Registry};
 
 pub static EXPLICIT_PATH_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\.{0,2}/").unwrap()
@@ -51,6 +51,18 @@ fn format_pypi_tag(ident: &Option<Ident>, tag: &str, parameters: &Option<PypiRan
     };
 
     format!("{}{}", base, format_pypi_parameters(parameters))
+}
+
+fn format_cargo(ident: &Option<Ident>, requirement: &CargoRequirement, parameters: &Option<CargoRangeParameters>) -> String {
+    let base = match ident {
+        Some(ident) => format!("cargo:{}@{}", ident.to_file_string(), requirement.to_file_string()),
+        None => format!("cargo:{}", requirement.to_file_string()),
+    };
+
+    match parameters {
+        Some(parameters) => format!("{}#{}", base, parameters.to_file_string()),
+        None => base,
+    }
 }
 
 fn format_jsr_semver(ident: &Option<Ident>, range: &zpm_semver::Range) -> String {
@@ -150,6 +162,17 @@ pub enum Range {
         parameters: Option<PypiRangeParameters>,
     },
 
+    /// A crate. The parameters are absent when the dependency asks for
+    /// the default features of the crate, and nothing else.
+    #[pattern(r"cargo:(?:(?<ident>[^#@]+)@)?(?<requirement>[^#@]*)(?:#(?<parameters>[^#]+))?")]
+    #[to_file_string(|params| format_cargo(&params.ident, &params.requirement, &params.parameters))]
+    #[to_print_string(|params| DataType::Range.colorize(&format_cargo(&params.ident, &params.requirement, &params.parameters)))]
+    Cargo {
+        ident: Option<Ident>,
+        requirement: CargoRequirement,
+        parameters: Option<CargoRangeParameters>,
+    },
+
     #[pattern(r"jsr:(?:(?<ident>.*)@)?(?<range>.*)")]
     #[to_file_string(|params| format_jsr_semver(&params.ident, &params.range))]
     #[to_print_string(|params| DataType::Range.colorize(&format_jsr_semver(&params.ident, &params.range)))]
@@ -201,6 +224,22 @@ pub enum Range {
     #[to_print_string(|params| DataType::Range.colorize(&format_path_range(&params.path)))]
     Folder {
         path: String,
+    },
+
+    /// A range of a package of an ecosystem, which it doesn't tell by itself
+    /// (cf `Range::is_location`): `ecosystem:pypi/git+https://...` is a
+    /// Python package, the same range without the prefix a package of npm.
+    /// The packages forward their ecosystem to these dependencies.
+    #[pattern(r"ecosystem:(?<ecosystem>[a-z]+)/(?<inner>.*)$")]
+    #[to_file_string(|params| format!("ecosystem:{}/{}", params.ecosystem.to_file_string(), params.inner.to_file_string()))]
+    #[to_print_string(|params| DataType::Range.colorize(&format!("ecosystem:{}/{}", params.ecosystem.to_file_string(), params.inner.to_file_string())))]
+    #[struct_attr(rkyv(serialize_bounds(__S: rkyv::ser::Writer + rkyv::ser::Allocator + rkyv::ser::Sharing, <__S as rkyv::rancor::Fallible>::Error: rkyv::rancor::Source)))]
+    #[struct_attr(rkyv(deserialize_bounds(__D: rkyv::de::Pooling, <__D as rkyv::rancor::Fallible>::Error: rkyv::rancor::Source)))]
+    #[struct_attr(rkyv(bytecheck(bounds(__C: rkyv::validation::ArchiveContext + rkyv::validation::SharedContext, <__C as rkyv::rancor::Fallible>::Error: rkyv::rancor::Source))))]
+    Qualified {
+        ecosystem: EcosystemName,
+        #[rkyv(omit_bounds)]
+        inner: Box<Range>,
     },
 
     #[pattern(r"patch:(?<inner>.*)#(?<path>.*)$")]
@@ -301,6 +340,7 @@ impl Range {
             Range::RegistryTag(params) => params.ident.as_ref(),
             Range::PypiSpecifier(params) => params.ident.as_ref(),
             Range::PypiTag(params) => params.ident.as_ref(),
+            Range::Cargo(params) => params.ident.as_ref(),
             Range::JsrSemver(params) => params.ident.as_ref(),
             Range::JsrTag(params) => params.ident.as_ref(),
             _ => None,
@@ -313,6 +353,7 @@ impl Range {
             Range::RegistryTag(params) => Some(&mut params.ident),
             Range::PypiSpecifier(params) => Some(&mut params.ident),
             Range::PypiTag(params) => Some(&mut params.ident),
+            Range::Cargo(params) => Some(&mut params.ident),
             Range::JsrSemver(params) => Some(&mut params.ident),
             Range::JsrTag(params) => Some(&mut params.ident),
             _ => None,
@@ -379,6 +420,22 @@ impl Range {
         }
     }
 
+    /// Whether the range says where a package is rather than which one of a
+    /// registry to pick, which doesn't tell which ecosystem the package is
+    /// of (cf `Range::Qualified`).
+    pub fn is_location(&self) -> bool {
+        matches!(self, Range::Link(_) | Range::Portal(_) | Range::Exec(_) | Range::Tarball(_) | Range::Folder(_) | Range::Git(_) | Range::Url(_))
+    }
+
+    /// The range without the ecosystem it may be qualified with (cf
+    /// `Range::Qualified`), which tells where the package is.
+    pub fn unqualified_range(&self) -> &Range {
+        match self {
+            Range::Qualified(params) => &params.inner,
+            _ => self,
+        }
+    }
+
     pub fn physical_range(&self) -> &Range {
         if let Range::Virtual(params) = self {
             params.inner.physical_range()
@@ -400,22 +457,6 @@ impl Range {
 
             Range::RegistryTag(params) if params.ident.is_none() => {
                 Range::AnonymousTag(AnonymousTagRange {tag: params.tag.clone()})
-            },
-
-            Range::PypiSpecifier(params) => {
-                Range::PypiSpecifier(PypiSpecifierRange {ident: None, specifier: params.specifier.clone(), parameters: params.parameters.clone()})
-            },
-
-            Range::PypiTag(params) => {
-                Range::PypiTag(PypiTagRange {ident: None, tag: params.tag.clone(), parameters: params.parameters.clone()})
-            },
-
-            Range::JsrSemver(params) => {
-                Range::JsrSemver(JsrSemverRange {ident: None, range: params.range.clone()})
-            },
-
-            Range::JsrTag(params) => {
-                Range::JsrTag(JsrTagRange {ident: None, tag: params.tag.clone()})
             },
 
             _ => self.clone(),
@@ -516,6 +557,11 @@ mod tests {
     #[case("npm:^1.0.0")]
     #[case("portal:./vendor/kit")]
     #[case("link:./vendor/kit")]
+    #[case("cargo:^1.2")]
+    #[case("cargo:*")]
+    #[case("cargo:serde_json@~1.0.100")]
+    #[case("cargo:>=1.0, <3#features=derive,std&default-features=false")]
+    #[case("cargo:openssl-src@^300#default-features=false")]
     fn test_range_value_roundtrip(#[case] str: &str) {
         let range
             = Range::from_file_string(str).unwrap();
@@ -524,6 +570,49 @@ mod tests {
             = Range::from_file_string(&range.to_file_string()).unwrap();
 
         assert_eq!(range, reparsed, "{str} became {}", range.to_file_string());
+    }
+
+    #[rstest]
+    #[case("cargo:1.2", None, "^1.2", None)]
+    #[case("cargo:", None, "*", None)]
+    #[case("cargo:serde@1#features=std,derive", Some("serde"), "^1", Some("features=derive,std"))]
+    #[case("cargo:0.3.1#default-features=false", None, "^0.3.1", Some("default-features=false"))]
+    fn test_cargo_ranges(#[case] str: &str, #[case] ident: Option<&str>, #[case] requirement: &str, #[case] parameters: Option<&str>) {
+        let Range::Cargo(params) = Range::from_file_string(str).unwrap() else {
+            panic!("{str} isn't a Cargo range");
+        };
+
+        assert_eq!(params.ident, ident.map(Ident::new));
+        assert_eq!(params.requirement.to_file_string(), requirement);
+        assert_eq!(params.parameters.map(|parameters| parameters.to_file_string()).as_deref(), parameters);
+    }
+
+    #[rstest]
+    #[case("cargo:^1#optional")]
+    #[case("cargo:^1#features=dep:serde")]
+    #[case("cargo:1.2.3 || 2")]
+    fn test_invalid_cargo_ranges(#[case] str: &str) {
+        assert!(!matches!(Range::from_file_string(str), Ok(Range::Cargo(_))), "{str} parsed as a Cargo range");
+    }
+
+    #[test]
+    fn test_cargo_resolution() {
+        let descriptor
+            = Descriptor::new(Ident::new("serde"), Range::from_file_string("cargo:^1").unwrap());
+
+        // The locators of the crates of the registry name them only if
+        // they're installed under another name
+        assert_eq!(descriptor.resolve_with(crate::Reference::from_file_string("cargo:serde@1.0.0").unwrap()).reference.to_file_string(), "cargo:1.0.0");
+        assert_eq!(descriptor.resolve_with(crate::Reference::from_file_string("cargo:serde_json@1.0.0").unwrap()).reference.to_file_string(), "cargo:serde_json@1.0.0");
+    }
+
+    #[test]
+    fn test_cargo_alias() {
+        let descriptor
+            = Descriptor::new(Ident::new("ssl"), Range::from_file_string("cargo:openssl@^0.10#features=vendored").unwrap());
+
+        assert_eq!(descriptor.range.alias_target().unwrap().to_file_string(), "openssl@cargo:^0.10#features=vendored");
+        assert_eq!(descriptor.range.to_anonymous_range().to_file_string(), "cargo:openssl@^0.10#features=vendored");
     }
 
     #[rstest]

@@ -1,16 +1,12 @@
-use std::collections::HashSet;
-
 use clipanion::cli;
-use wax::{Glob, Program};
-use zpm_config::Configuration;
-use zpm_parsers::{Document, JsonDocument};
+use wax::Glob;
 use zpm_primitives::Ident;
 use zpm_utils::ToFileString;
 
 use crate::{
     error::Error,
     manifest_update::ManifestUpdate,
-    project::{InstallMode, Project, RunInstallOptions, Workspace},
+    project::{InstallMode, Project, RunInstallOptions},
 };
 
 /// Remove dependencies from the project
@@ -29,6 +25,8 @@ use crate::{
 ///   cost.
 ///
 /// This command accepts glob patterns as arguments. Make sure to escape the patterns, to prevent your own shell from trying to expand them.
+///
+/// The workspaces that are crates (those of the islands using the `cargo` linker) get the dependencies removed from their `Cargo.toml`.
 ///
 /// ## Examples
 ///
@@ -71,8 +69,11 @@ impl Remove {
         let project
             = Project::new(None).await?;
 
-        let ident_globs = self.identifiers.iter()
-            .map(|ident| Glob::new(ident.as_str()).unwrap())
+        let globs = self.identifiers.iter()
+            .map(|ident| Glob::new(ident.as_str()).map_err(|_| Error::InvalidIdent(ident.to_file_string())))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let patterns = globs.iter()
             .collect::<Vec<_>>();
 
         let mut manifest_update
@@ -80,16 +81,13 @@ impl Remove {
 
         if self.all {
             for workspace in &project.workspaces {
-                self.remove_dependencies_from_manifest(&mut manifest_update, &project.config, workspace, &ident_globs)?;
+                workspace.manifest.remove_dependencies(&project, workspace, &patterns, &mut manifest_update)?;
             }
         } else {
-            let active_workspace_idx
-                = project.active_workspace_idx()?;
+            let workspace
+                = project.active_workspace()?;
 
-            let active_workspace
-                = &project.workspaces[active_workspace_idx];
-
-            self.remove_dependencies_from_manifest(&mut manifest_update, &project.config, active_workspace, &ident_globs)?;
+            workspace.manifest.remove_dependencies(&project, workspace, &patterns, &mut manifest_update)?;
         }
 
         let mut project
@@ -99,61 +97,6 @@ impl Remove {
             mode: self.mode,
             ..Default::default()
         }).await?;
-
-        Ok(())
-    }
-
-    fn remove_dependencies_from_manifest(&self, manifest_update: &mut ManifestUpdate, config: &Configuration, workspace: &Workspace, ident_globs: &[Glob]) -> Result<(), Error> {
-        let all_dependencies = workspace.manifest.remote.dependencies.keys()
-            .chain(workspace.manifest.remote.optional_dependencies.keys())
-            .chain(workspace.manifest.remote.peer_dependencies.keys())
-            .chain(workspace.manifest.dev_dependencies.keys())
-            .collect::<HashSet<_>>();
-
-        let mut removed_dependencies = all_dependencies.into_iter()
-            .filter(|ident| ident_globs.iter().any(|glob| glob.is_match(ident.as_str())))
-            .cloned()
-            .collect::<Vec<_>>();
-
-        if config.settings.enable_auto_types.value {
-            removed_dependencies = removed_dependencies.into_iter()
-                .flat_map(|ident| vec![ident.type_ident(), ident])
-                .collect::<Vec<_>>();
-        }
-
-        let manifest_path = workspace.path
-            .with_join_str("package.json");
-
-        let manifest_content = manifest_path
-            .fs_read_prealloc()?;
-
-        let mut document
-            = JsonDocument::new(manifest_content)?;
-
-        for ident in removed_dependencies.iter() {
-            document.set_path(
-                &zpm_parsers::Path::from_segments(vec!["dependencies".to_string(), ident.to_file_string()]),
-                zpm_parsers::Value::Undefined,
-            )?;
-
-            document.set_path(
-                &zpm_parsers::Path::from_segments(vec!["optionalDependencies".to_string(), ident.to_file_string()]),
-                zpm_parsers::Value::Undefined,
-            )?;
-
-            document.set_path(
-                &zpm_parsers::Path::from_segments(vec!["peerDependencies".to_string(), ident.to_file_string()]),
-                zpm_parsers::Value::Undefined,
-            )?;
-
-            document.set_path(
-                &zpm_parsers::Path::from_segments(vec!["devDependencies".to_string(), ident.to_file_string()]),
-                zpm_parsers::Value::Undefined,
-            )?;
-        }
-
-        manifest_update
-            .write(&manifest_path, &document.input)?;
 
         Ok(())
     }

@@ -1034,6 +1034,12 @@ macro_rules! merge_optional_settings {
 
 include!(concat!(env!("OUT_DIR"), "/schema.rs"));
 
+impl IslandDefinition {
+    pub fn matches_workspace(&self, workspace_name: &zpm_primitives::Ident) -> bool {
+        self.workspaces.iter().any(|glob| glob.value.check(workspace_name))
+    }
+}
+
 impl PackageRule {
     fn has_filter(&self) -> bool {
         self.ecosystem_filter.value.is_some()
@@ -2604,7 +2610,7 @@ merge_settings!(crate::types::WinLinkType, |s: &str| FromFileString::from_file_s
 merge_settings!(crate::types::LogLevel, |s: &str| FromFileString::from_file_string(s).unwrap());
 merge_settings!(crate::types::NpmPublishAccess, |s: &str| FromFileString::from_file_string(s).unwrap());
 merge_settings!(crate::types::NpmTrustPolicy, |s: &str| FromFileString::from_file_string(s).unwrap());
-merge_settings!(crate::types::EcosystemFilter, |s: &str| FromFileString::from_file_string(s).unwrap());
+merge_settings!(zpm_primitives::EcosystemName, |s: &str| FromFileString::from_file_string(s).unwrap());
 merge_optional_settings!(crate::types::NodeLinker);
 merge_optional_settings!(crate::types::NodePackageMapType);
 merge_optional_settings!(crate::types::IslandLinker);
@@ -2616,5 +2622,5 @@ merge_optional_settings!(crate::types::WinLinkType);
 merge_optional_settings!(crate::types::LogLevel);
 merge_optional_settings!(crate::types::NpmPublishAccess);
 merge_optional_settings!(crate::types::NpmTrustPolicy);
-merge_optional_settings!(crate::types::EcosystemFilter);
+merge_optional_settings!(zpm_primitives::EcosystemName);
 merge_optional_settings!(Path);

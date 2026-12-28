@@ -2,10 +2,10 @@ use std::{collections::{BTreeMap, BTreeSet, HashSet}, io::ErrorKind, sync::{Arc,
 
 use colored::Colorize;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use zpm_config::{Configuration, ConfigurationContext, IslandLinker, Settings, Source};
+use zpm_config::{Configuration, ConfigurationContext, IslandDefinition, IslandLinker, Settings, Source};
 use zpm_macro_enum::zpm_enum;
 use zpm_parsers::JsonDocument;
-use zpm_primitives::{Descriptor, Ident, Locator, Range, Reference, WorkspaceIdentReference, WorkspaceMagicRange, WorkspacePathReference};
+use zpm_primitives::{Descriptor, EcosystemName, Ident, Locator, Range, Reference, WorkspaceIdentReference, WorkspaceMagicRange, WorkspacePathReference};
 use zpm_switch::get_bin_version;
 use zpm_tasks::{apply_workspace_defaults, extract_workspace_defaults, parse as parse_taskfile, strip_workspace_defaults, ResolvedTasks, Task, TaskFile, TaskId, TaskName};
 use zpm_utils::{DataType, Glob, Hash64, Hash64Writer, IoResultExt, LastModifiedAt, Path, System, ToFileString, ToHumanString, is_terminal};
@@ -16,16 +16,23 @@ use zpm_import::{find_foreign_lockfile, import_classic_lockfile, import_foreign_
 use crate::{
     cache::{CompositeCache, DiskCache},
     content_flags,
+    declarations::Declaration,
     diff_finder::CacheEntry,
     error::Error,
     git::{GitOperation, detect_git_operation},
     http::HttpClient,
     http_npm,
+    metadata_cache,
     install::{InstallContext, InstallManager, InstallResult, InstallState},
+    install_lock::InstallLock,
+    linker,
     lockfile::{Lockfile, LockfileMetadata, LockfileProject, from_legacy_berry_lockfile, from_lockfile_import},
     lockfile_migration::{LockfileMigration, migrate_legacy_lockfile_settings},
     manifest::{Manifest, helpers::read_manifest_with_size},
-    manifest_finder::CachedManifestFinder,
+    cargo::{manifest::{CARGO_MANIFEST_NAME, CargoWorkspace}, workspace::{LoadedCrates, load_crates}},
+    ecosystems::{DependencyScope, EcosystemExt, EcosystemOption},
+    manifest_finder::{CachedManifestFinder, FoundManifest},
+    manifests::{CrateManifest, ManifestKind, WorkspaceManifest},
     npm::NpmEntryExt,
     primitives_exts::RangeExt,
     report::{StreamReport, StreamReportConfig, async_section, current_report, with_report_result},
@@ -201,6 +208,8 @@ pub struct RunInstallOptions {
     pub check_checksums: bool,
     pub check_resolutions: bool,
     pub enforced_resolutions: BTreeMap<Descriptor, Option<Locator>>,
+    /// Cf `InstallContext::island_enforced_versions`
+    pub island_enforced_versions: BTreeMap<String, Vec<Locator>>,
     pub prune_dev_dependencies: bool,
     pub mode: Option<InstallMode>,
     pub refresh_lockfile: bool,
@@ -287,6 +296,9 @@ pub struct Project {
     pub workspaces: Vec<Workspace>,
     pub workspaces_by_ident: BTreeMap<Ident, usize>,
     pub workspaces_by_rel_path: BTreeMap<Path, usize>,
+
+    /// The Cargo workspace of each Cargo island.
+    cargo_workspaces: BTreeMap<String, Result<CargoWorkspace, Error>>,
 
     pub last_modified_at: LastModifiedAt,
     pub install_state: Option<InstallState>,
@@ -406,11 +418,25 @@ impl Project {
         let root_workspace
             = Workspace::from_root_path(&project_cwd)?;
 
-        let mut workspaces = root_workspace
-            .workspaces().await?;
+        let (mut workspaces, crate_folders) = root_workspace
+            .workspaces_and_crates().await?;
 
         // Add root workspace to the beginning
         workspaces.insert(0, root_workspace);
+
+        let LoadedCrates {last_changed_at, cargo_workspaces}
+            = load_crates(&project_cwd, &config.settings.unstable_islands, &mut workspaces, &crate_folders)?;
+
+        last_modified_at.update(last_changed_at);
+
+        assign_islands(&config.settings.unstable_islands, &mut workspaces);
+
+        // The package cwd was only looked for among the package.json files
+        let package_cwd = workspaces.iter()
+            .filter(|workspace| workspace.crate_manifest().is_some() && workspace.path.contains(&shell_cwd) && package_cwd.contains(&workspace.path))
+            .map(|workspace| workspace.path.clone())
+            .max_by_key(|path| path.as_str().len())
+            .unwrap_or(package_cwd);
 
         let mut workspaces_by_ident
             = BTreeMap::new();
@@ -418,7 +444,8 @@ impl Project {
             = BTreeMap::new();
 
         for (idx, workspace) in workspaces.iter().enumerate() {
-            workspaces_by_ident.insert(workspace.locator().ident.clone(), idx);
+            workspaces_by_ident.insert(workspace.name.clone(), idx);
+
             workspaces_by_rel_path.insert(workspace.rel_path.clone(), idx);
 
             last_modified_at.update(workspace.last_changed_at);
@@ -433,11 +460,19 @@ impl Project {
         let mut island_engines
             = BTreeMap::new();
 
-        for (island_id, island) in &config.settings.unstable_islands {
+        for island_id in config.settings.unstable_islands.keys() {
+            let members = workspaces.iter()
+                .filter(|workspace| workspace.island.as_ref() == Some(island_id))
+                .collect::<Vec<_>>();
+
+            // Crates don't run in Node.js nor Python
+            if members.iter().any(|workspace| workspace.ecosystem == EcosystemName::Cargo) {
+                continue;
+            }
+
             // The root folder holds the version files of the project
-            let workspace_folders = workspaces.iter()
+            let workspace_folders = members.iter()
                 .filter(|workspace| !workspace.rel_path.is_empty())
-                .filter(|workspace| island.workspaces.iter().any(|glob| glob.value.check(&workspace.name)))
                 .map(|workspace| workspace.rel_path.clone())
                 .collect::<Vec<_>>();
 
@@ -460,6 +495,7 @@ impl Project {
             workspaces,
             workspaces_by_ident,
             workspaces_by_rel_path,
+            cargo_workspaces,
 
             last_modified_at,
             install_state: None,
@@ -472,6 +508,15 @@ impl Project {
             island_engines,
             ignored_version_files,
         })
+    }
+
+    /// The Cargo workspace made of the crates of an island, unless one of
+    /// their manifests is invalid.
+    pub fn cargo_workspace(&self, island_id: &str) -> Result<&CargoWorkspace, Error> {
+        self.cargo_workspaces.get(island_id)
+            .ok_or_else(|| Error::EmptyIsland(island_id.to_string()))?
+            .as_ref()
+            .map_err(|error| error.clone())
     }
 
     pub fn manifest_path(&self) -> Path {
@@ -542,6 +587,18 @@ impl Project {
 
     pub fn install_state_path(&self) -> Path {
         self.ignore_path().with_join_str("install")
+    }
+
+    pub fn install_lock_path(&self) -> Path {
+        self.ignore_path().with_join_str("install.lock")
+    }
+
+    /// Keeps the other Yarn processes from installing the project until the
+    /// returned lock is dropped (see `install_lock`). The second value tells
+    /// whether another process held it first, in which case it probably
+    /// installed the project in the meantime.
+    pub async fn acquire_install_lock(&self) -> Result<(InstallLock, bool), Error> {
+        InstallLock::acquire(self.install_lock_path()).await
     }
 
     pub fn build_state_path(&self) -> Path {
@@ -890,6 +947,20 @@ impl Project {
         Ok(LockfileUpdate {contents: Some(contents)})
     }
 
+    /// Writes a manifest generated by the install, which then doesn't count
+    /// as a change that another install would have to look at.
+    pub fn write_manifest(&mut self, path: &Path, content: &str) -> Result<(), Error> {
+        path.fs_change(content, false)?;
+
+        let changed_at = path.fs_metadata()?.modified()?
+            .duration_since(UNIX_EPOCH).unwrap()
+            .as_nanos();
+
+        self.last_modified_at.update(changed_at);
+
+        Ok(())
+    }
+
     pub fn write_lockfile(&mut self, update: LockfileUpdate) -> Result<(), Error> {
         if let Some(contents) = update.contents {
             // The migration lockfile lives in a folder that may not exist yet
@@ -969,8 +1040,20 @@ impl Project {
         ))
     }
 
+    pub fn package_json_workspaces(&self) -> impl Iterator<Item = &Workspace> {
+        self.workspaces.iter()
+            .filter(|workspace| workspace.package_json().is_some())
+    }
+
     pub fn root_workspace(&self) -> &Workspace {
         &self.workspaces[0]
+    }
+
+    /// The package.json at the root of the project, which every project
+    /// has.
+    pub fn root_manifest(&self) -> &Manifest {
+        self.root_workspace().package_json()
+            .expect("Assertion failed: The root workspace should be a package")
     }
 
     pub fn root_workspace_mut(&mut self) -> &mut Workspace {
@@ -1040,6 +1123,13 @@ impl Project {
         Ok(&mut self.workspaces[idx])
     }
 
+    /// The workspace that the npm package of this name would be; the crates
+    /// aren't any.
+    pub fn try_package_workspace_by_ident(&self, ident: &Ident) -> Option<&Workspace> {
+        self.workspace_by_ident(ident).ok()
+            .filter(|workspace| workspace.package_json().is_some())
+    }
+
     pub fn workspace_by_ident(&self, ident: &Ident) -> Result<&Workspace, Error> {
         let idx = self.workspaces_by_ident.get(ident)
             .ok_or_else(|| Error::WorkspaceNotFound(ident.clone()))?;
@@ -1084,7 +1174,7 @@ impl Project {
     }
 
     pub fn try_workspace_by_descriptor(&self, descriptor: &Descriptor) -> Result<Option<&Workspace>, Error> {
-        self.workspace_set().try_by_descriptor(descriptor, self.config.settings.enable_transparent_workspaces.value, |workspace| Some(&workspace.manifest))
+        self.workspace_set().try_by_descriptor(descriptor, self.config.settings.enable_transparent_workspaces.value, |workspace| workspace.package_json())
     }
 
     /// The workspaces of the project, without anything else from it.
@@ -1104,6 +1194,13 @@ impl Project {
         Ok(workspace)
     }
 
+    /// The workspaces of the crates that the crate of a workspace depends on.
+    pub fn crate_dependencies<'a>(&'a self, workspace: &'a Workspace) -> impl Iterator<Item = &'a Workspace> {
+        workspace.crate_manifest().into_iter()
+            .flat_map(|crate_manifest| &crate_manifest.dependencies)
+            .filter_map(|rel_path| self.workspaces_by_rel_path.get(rel_path).map(|idx| &self.workspaces[*idx]))
+    }
+
     pub fn workspace_by_rel_path(&self, rel_path: &Path) -> Result<&Workspace, Error> {
         self.try_workspace_by_rel_path(rel_path)?
             .ok_or(Error::WorkspacePathNotFound(rel_path.clone()))
@@ -1121,16 +1218,18 @@ impl Project {
                 continue;
             }
 
-            let workspace
-                = self.workspace_by_ident(&ident)?;
+            // What the crates depend on is up to Cargo
+            let Some(manifest) = self.workspace_by_ident(&ident)?.package_json() else {
+                continue;
+            };
 
             let mut relevant_dependencies
-                = workspace.manifest.remote.dependencies.values()
-                    .chain(workspace.manifest.remote.optional_dependencies.values())
+                = manifest.remote.dependencies.values()
+                    .chain(manifest.remote.optional_dependencies.values())
                     .collect::<Vec<_>>();
 
             if include_dev_dependencies {
-                relevant_dependencies.extend(workspace.manifest.dev_dependencies.values());
+                relevant_dependencies.extend(manifest.dev_dependencies.values());
             }
 
             for dependency in relevant_dependencies {
@@ -1184,16 +1283,73 @@ impl Project {
         None
     }
 
+    /// The dependencies the manifests of the workspaces of the given
+    /// ecosystems declare (cf `WorkspaceManifest::declarations`). Those a file
+    /// declares for several workspaces (the ones the crates inherit from the
+    /// root manifest, say) are only listed once.
+    pub fn list_declarations(&self, ecosystems: &BTreeSet<EcosystemName>) -> Result<Vec<Declaration>, Error> {
+        let mut declarations
+            = Vec::new();
+        let mut listed
+            = BTreeSet::new();
+
+        for workspace in &self.workspaces {
+            if !ecosystems.contains(&workspace.ecosystem) {
+                continue;
+            }
+
+            for declaration in workspace.manifest.declarations(self, workspace)? {
+                if listed.insert((declaration.file_path.clone(), declaration.field_path.clone(), declaration.scope.clone())) {
+                    declarations.push(declaration);
+                }
+            }
+        }
+
+        Ok(declarations)
+    }
+
+    /// Whether an island resolves and links the dependencies of the
+    /// workspace, instead of the project.
+    pub fn is_island_workspace(&self, workspace: &Workspace) -> bool {
+        workspace.island.is_some()
+    }
+
+    /// The ecosystem of an island: the one its linker installs.
+    pub fn island_ecosystem(&self, island_id: &str) -> Option<EcosystemName> {
+        self.config.settings.unstable_islands.get(island_id)
+            .map(|island| linker::island_linker_ecosystem(island.linker.value))
+    }
+
+    /// What the dependencies of a workspace are about: its ecosystem, and
+    /// the island installing it if any.
+    pub fn dependency_scope(&self, workspace: &Workspace) -> DependencyScope {
+        DependencyScope {
+            ecosystem: workspace.ecosystem,
+            islands: workspace.island.iter().cloned().collect(),
+        }
+    }
+
+    /// The ecosystems the commands working on several workspaces apply to:
+    /// those requested by the user, or else the one of the workspace the
+    /// command is run from.
+    pub fn select_ecosystems(&self, requested: &[EcosystemOption]) -> BTreeSet<EcosystemName> {
+        if !requested.is_empty() {
+            return requested.iter().map(|option| option.0).collect();
+        }
+
+        let current_workspace = self.try_closest_workspace_by_rel_path(&self.package_cwd)
+            .unwrap_or_else(|| self.root_workspace());
+
+        BTreeSet::from([current_workspace.ecosystem])
+    }
+
     pub fn try_island_by_rel_path(&self, rel_path: &Path, linker: IslandLinker) -> Option<&Workspace> {
         let workspace
             = self.try_closest_workspace_by_rel_path(rel_path)?;
 
-        self.config.settings.unstable_islands
-            .values()
-            .any(|island| {
-                island.linker.value == linker
-                    && island.workspaces.iter().any(|glob| glob.value.check(&workspace.name))
-            })
+        workspace.island.as_ref()
+            .and_then(|island_id| self.config.settings.unstable_islands.get(island_id))
+            .is_some_and(|island| island.linker.value == linker)
             .then_some(workspace)
     }
 
@@ -1243,7 +1399,7 @@ impl Project {
 
     fn package_binaries_at(&self, locator: &Locator, package_location: &Path) -> Result<BTreeMap<String, Binary>, Error> {
         // Link dependencies never have any package.json, so we mustn't even try to read them.
-        if matches!(locator.reference, Reference::Link(_)) {
+        if locator.reference.is_link() {
             return Ok(BTreeMap::new());
         }
 
@@ -1288,26 +1444,6 @@ impl Project {
     }
 
     pub fn is_lockfile_fresh(&self) -> Result<bool, Error> {
-        fn normalize_lockfile_descriptor(descriptor: &mut Descriptor) {
-            match &descriptor.range {
-                Range::AnonymousSemver(params) => {
-                    descriptor.range = zpm_primitives::RegistrySemverRange {
-                        ident: None,
-                        range: params.range.clone(),
-                    }.into();
-                },
-
-                Range::AnonymousTag(params) => {
-                    descriptor.range = zpm_primitives::RegistryTagRange {
-                        ident: None,
-                        tag: params.tag.clone(),
-                    }.into();
-                },
-
-                _ => {},
-            }
-        }
-
         if self.config.settings.enable_hardened_mode.value {
             return Ok(false);
         }
@@ -1320,7 +1456,7 @@ impl Project {
             return Ok(false);
         }
 
-        if self.workspaces.iter().any(|workspace| !workspace.manifest.resolutions.is_empty()) {
+        if self.workspaces.iter().any(|workspace| workspace.package_json().is_some_and(|manifest| !manifest.resolutions.is_empty())) {
             return Ok(false);
         }
 
@@ -1356,6 +1492,12 @@ impl Project {
 
             let dependency_descriptors
                 = if let Some(workspace) = self.try_workspace_by_locator(&locator)? {
+                    // The projects with islands don't get there, so all the
+                    // workspaces are packages
+                    let Some(manifest) = workspace.package_json() else {
+                        return Ok(false);
+                    };
+
                     // The engines of the project are dependencies of its
                     // root workspace (unless it declares them itself)
                     let engines = match workspace.rel_path == self.root_workspace().rel_path {
@@ -1364,11 +1506,11 @@ impl Project {
                     };
 
                     let engines = engines.into_iter()
-                        .filter(|descriptor| workspace.manifest.iter_hard_dependencies().all(|dependency| dependency.ident != &descriptor.ident));
+                        .filter(|descriptor| manifest.iter_hard_dependencies().all(|dependency| dependency.ident != &descriptor.ident));
 
-                    workspace.manifest.remote.dependencies.values()
-                        .chain(workspace.manifest.remote.optional_dependencies.values())
-                        .chain(workspace.manifest.dev_dependencies.values())
+                    manifest.remote.dependencies.values()
+                        .chain(manifest.remote.optional_dependencies.values())
+                        .chain(manifest.dev_dependencies.values())
                         .cloned()
                         .chain(engines)
                         .collect::<Vec<_>>()
@@ -1394,7 +1536,10 @@ impl Project {
                 // lookup has to happen on the normalized form as well: plain
                 // semver ranges only match a workspace once they became
                 // registry ranges (and workspaces aren't in the lockfile).
-                normalize_lockfile_descriptor(&mut descriptor);
+                // The projects with islands don't get there, so the ranges
+                // of the workspaces are all for npm.
+                descriptor.range
+                    = EcosystemName::of_dependent(&locator).qualify_range(&descriptor.ident, &descriptor.range)?;
 
                 if let Some(workspace) = self.try_workspace_by_descriptor(&descriptor)? {
                     process_queue.push(workspace.locator());
@@ -1526,7 +1671,7 @@ impl Project {
             = None;
 
         for (descriptor, locator) in &install_state.descriptor_to_locator {
-            let range = descriptor.range.physical_range();
+            let range = descriptor.range.physical_range().unqualified_range();
 
             if !matches!(range, Range::Tarball(_) | Range::Folder(_) | Range::Exec(_) | Range::Patch(_) | Range::Portal(_)) {
                 continue;
@@ -1577,7 +1722,7 @@ impl Project {
                 None => self.project_cwd.clone(),
             };
 
-            let unchanged = match (range, locator.reference.physical_reference()) {
+            let unchanged = match (range, locator.reference.physical_reference().unqualified_reference()) {
                 (Range::Tarball(_), Reference::Tarball(reference_params)) => {
                     let tarball_path
                         = resolve_local_path(&context_directory, &reference_params.path)?;
@@ -1818,8 +1963,14 @@ impl Project {
 
         // Both node_modules linkers create this folder for every workspace.
         // A missing one needs relinking; damage inside it still needs --force.
+        // The node-modules linker leaves the workspaces of the islands to
+        // them though, and the venv islands don't create any such folder.
         if matches!(self.config.settings.node_linker.value, zpm_config::NodeLinker::NodeModules | zpm_config::NodeLinker::Pnpm) {
-            let all_workspace_trees_present = self.workspaces.iter()
+            let all_workspace_trees_present = self.package_json_workspaces()
+                .filter(|workspace| {
+                    self.config.settings.node_linker.value != zpm_config::NodeLinker::NodeModules
+                        || self.try_island_by_rel_path(&workspace.rel_path, IslandLinker::Venv).is_none()
+                })
                 .all(|workspace| workspace.path.with_join_str("node_modules").fs_exists());
 
             if !all_workspace_trees_present {
@@ -2077,15 +2228,24 @@ impl Project {
         let package_location
             = self.package_location(locator)?;
 
-        let manifest_text = self.project_cwd
-            .with_join(&package_location)
-            .with_join_str(MANIFEST_NAME)
-            .fs_read_text_with_zip()?;
+        // The folder of a crate doesn't have a package.json
+        let is_crate = self.try_workspace_by_locator(locator)?
+            .is_some_and(|workspace| workspace.crate_manifest().is_some());
 
-        let manifest: ScriptManifest
-            = JsonDocument::hydrate_from_str(&manifest_text)?;
+        let scripts = match is_crate {
+            true => None,
 
-        if let Some(script) = manifest.scripts.as_ref().and_then(|s| s.get(name)) {
+            false => {
+                let manifest_text = self.project_cwd
+                    .with_join(&package_location)
+                    .with_join_str(MANIFEST_NAME)
+                    .fs_read_text_with_zip()?;
+
+                JsonDocument::hydrate_from_str::<ScriptManifest>(&manifest_text)?.scripts
+            },
+        };
+
+        if let Some(script) = scripts.as_ref().and_then(|scripts| scripts.get(name)) {
             return Ok((locator.clone(), script.clone()));
         }
 
@@ -2097,13 +2257,13 @@ impl Project {
             = self.workspaces.iter();
 
         let script_match = iterator
-            .find_map(|w| w.manifest.scripts.get(name).map(|s| (w.locator(), s.clone())));
+            .find_map(|w| w.package_json()?.scripts.get(name).map(|s| (w.locator(), s.clone())));
 
         if script_match.is_none() {
             return Err(Error::GlobalScriptNotFound(name.to_string()));
         }
 
-        if iterator.any(|w| w.manifest.scripts.contains_key(name)) {
+        if iterator.any(|w| w.package_json().is_some_and(|manifest| manifest.scripts.contains_key(name))) {
             return Err(Error::AmbiguousScriptName(name.to_string()));
         }
 
@@ -2115,37 +2275,39 @@ impl Project {
     }
 
     pub(crate) async fn lazy_install_with_auto_dedupe(&mut self, auto_dedupe: bool) -> Result<(), Error> {
+        let roots
+            = self.try_workspace_by_rel_path(&self.package_cwd)?
+                .map(|workspace| workspace.name.clone())
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+
+        self.lazy_install_workspaces(roots, auto_dedupe).await
+    }
+
+    /// Makes sure the dependencies of the given workspaces are installed
+    /// (those of all the workspaces in the default `lazyInstallMode`),
+    /// installing them if need be. Without any workspace (commands running
+    /// outside of them, say from the folder of a dependency), only makes
+    /// sure the project got installed at all.
+    pub async fn lazy_install_workspaces(&mut self, roots: BTreeSet<Ident>, auto_dedupe: bool) -> Result<(), Error> {
         self.refresh_install_state()?;
 
-        // After a production install, the user explicitly asked to leave
-        // devDependencies out; don't undo that by extending the install
-        let production
-            = self.install_state.as_ref().is_some_and(|install_state| install_state.production);
-        let include_dev_dependencies
-            = !production;
+        if self.check_install(&self.lazy_install_request(&roots)?)? == InstallCheck::Satisfied {
+            return Ok(());
+        }
 
-        let required_workspaces
-            = self.try_workspace_by_rel_path(&self.package_cwd)?
-                .map(|workspace| self.workspace_dependency_closure([workspace.name.clone()], include_dev_dependencies))
-                .transpose()?;
+        // Concurrent commands (tasks running in parallel, ...) would all
+        // find the project needing an install; only one of them must run
+        // it, and the others must then find it done. The lock is only taken
+        // once an install is known to be needed, so that the commands that
+        // don't need one never wait for it.
+        let (_install_lock, _)
+            = self.acquire_install_lock().await?;
 
-        let request = InstallRequest {
-            workspaces: match (self.config.settings.lazy_install_mode.value, required_workspaces) {
-                // Commands that run outside of the workspaces (say, from
-                // the folder of a dependency) don't need any of them
-                (_, None) => Some(BTreeSet::new()),
+        self.refresh_install_state()?;
 
-                (zpm_config::LazyInstallMode::All, Some(_)) => None,
-                (zpm_config::LazyInstallMode::Focused, Some(required_workspaces)) => Some(required_workspaces),
-            },
-
-            dev_dependencies: include_dev_dependencies,
-
-            // The packages are all the command needs; what a previous
-            // install left to do (builds that were skipped or that failed,
-            // constraints) is for `yarn install` to bring up.
-            complete: false,
-        };
+        let request
+            = self.lazy_install_request(&roots)?;
 
         let install_roots = match self.check_install(&request)? {
             InstallCheck::Satisfied => return Ok(()),
@@ -2162,7 +2324,7 @@ impl Project {
             check_checksums: false,
             check_resolutions: false,
             enforced_resolutions: BTreeMap::new(),
-            prune_dev_dependencies: production,
+            prune_dev_dependencies: !request.dev_dependencies,
             refresh_lockfile: false,
             silent_or_error: true,
             silent_progress,
@@ -2175,7 +2337,49 @@ impl Project {
         Ok(())
     }
 
+    /// What a lazy install of the given workspaces needs the last install
+    /// to have put in place (see `lazy_install_workspaces`).
+    fn lazy_install_request(&self, roots: &BTreeSet<Ident>) -> Result<InstallRequest, Error> {
+        // After a production install, the user explicitly asked to leave
+        // devDependencies out; don't undo that by extending the install
+        let production
+            = self.install_state.as_ref().is_some_and(|install_state| install_state.production);
+        let include_dev_dependencies
+            = !production;
+
+        let workspaces = match self.config.settings.lazy_install_mode.value {
+            // Commands that run outside of the workspaces (say, from
+            // the folder of a dependency) don't need any of them
+            _ if roots.is_empty() => Some(BTreeSet::new()),
+
+            zpm_config::LazyInstallMode::All => None,
+            zpm_config::LazyInstallMode::Focused => Some(self.workspace_dependency_closure(roots.iter().cloned(), include_dev_dependencies)?),
+        };
+
+        Ok(InstallRequest {
+            workspaces,
+
+            dev_dependencies: include_dev_dependencies,
+
+            // The packages are all the command needs; what a previous
+            // install left to do (builds that were skipped or that failed,
+            // constraints) is for `yarn install` to bring up.
+            complete: false,
+        })
+    }
+
     pub async fn run_install(&mut self, options: RunInstallOptions) -> Result<InstallResult, Error> {
+        // No two installs of a project may run at the same time (see
+        // `install_lock`); lazy installs already hold the lock by now
+        let (_install_lock, waited)
+            = self.acquire_install_lock().await?;
+
+        // The install state we loaded (if any) may predate the install the
+        // other process just ran
+        if waited {
+            self.refresh_install_state()?;
+        }
+
         // Useful for optimization purposes as we can reuse some information such as content flags.
         // Discard errors; worst case scenario we just recompute the whole state from scratch.
         if self.install_state.is_none() {
@@ -2194,7 +2398,7 @@ impl Project {
             = crate::system_fetch::SystemFetchPolicy::from_config(&self.config);
 
         let background_writes
-            = Arc::new(http_npm::BackgroundWrites::new());
+            = Arc::new(metadata_cache::BackgroundWrites::new());
 
         let drain_background_writes
             = background_writes.clone();
@@ -2218,15 +2422,12 @@ impl Project {
                 };
 
                 for workspace in self.workspaces.iter().skip(1) {
-                    if workspace.manifest.resolutions.is_empty() {
+                    if workspace.package_json().is_none_or(|manifest| manifest.resolutions.is_empty()) {
                         continue;
                     }
 
                     // Island workspaces apply their resolutions to their island
-                    let in_island = self.config.settings.unstable_islands.values()
-                        .any(|island| island.workspaces.iter().any(|glob| glob.value.check(&workspace.name)));
-
-                    if in_island {
+                    if self.is_island_workspace(workspace) {
                         continue;
                     }
 
@@ -2273,6 +2474,7 @@ impl Project {
                     .set_check_checksums(options.check_checksums)
                     .set_check_resolutions(options.check_resolutions)
                     .set_enforced_resolutions(options.enforced_resolutions)
+                    .set_island_enforced_versions(options.island_enforced_versions)
                     .set_prune_dev_dependencies(options.prune_dev_dependencies)
                     .set_refresh_lockfile(options.refresh_lockfile)
                     .set_mode(options.mode)
@@ -2388,7 +2590,7 @@ impl Project {
 
         let task_file
             = apply_workspace_defaults(local_task_file, defaults, |name| {
-                workspace.manifest.scripts.contains_key(name)
+                workspace.package_json().is_some_and(|manifest| manifest.scripts.contains_key(name))
             });
 
         (task_file, sources)
@@ -2452,10 +2654,10 @@ impl Project {
                 return Ok(vec![]);
             };
 
-            let is_context_dependency = |ident: &Ident| {
-                context_ws.manifest.remote.dependencies.contains_key(ident)
-                    || context_ws.manifest.dev_dependencies.contains_key(ident)
-            };
+            let is_context_dependency = |ident: &Ident| context_ws.package_json().is_some_and(|manifest| {
+                manifest.remote.dependencies.contains_key(ident)
+                    || manifest.dev_dependencies.contains_key(ident)
+            });
 
             // A glob skips the workspaces whose tasks can't be depended on;
             // a reference without wildcard names one, so it's a mistake
@@ -2493,8 +2695,10 @@ impl Project {
             };
 
             // Check if include_ident is in workspace's dependencies or devDependencies
-            ws.manifest.remote.dependencies.contains_key(include_ident)
-                || ws.manifest.dev_dependencies.contains_key(include_ident)
+            ws.package_json().is_some_and(|manifest| {
+                manifest.remote.dependencies.contains_key(include_ident)
+                    || manifest.dev_dependencies.contains_key(include_ident)
+            })
         };
 
         let resolved = zpm_tasks::resolve_many_detached(root_tasks, get_task_file, resolve_ident_glob, is_dependency, is_detached)
@@ -2600,12 +2804,41 @@ pub struct ResolveTaskResult {
     pub source_files: Vec<Path>,
 }
 
+/// Whether a workspace is one of an island: its patterns match it, and its
+/// linker installs its ecosystem (the patterns can thus match workspaces of
+/// other ecosystems, which aren't the island's).
+pub fn is_island_workspace(island: &IslandDefinition, workspace: &Workspace) -> bool {
+    island.matches_workspace(&workspace.name)
+        && linker::island_linker_ecosystem(island.linker.value) == workspace.ecosystem
+}
+
+/// Gives each workspace the island it's one of. Every command loads the
+/// project, including those that would fix the islands, so what the islands
+/// can't install is reported by the installs (cf `island::resolve_islands`),
+/// which check that a workspace is in a single island; until then, the first
+/// of them is the one it's in.
+fn assign_islands(islands: &BTreeMap<String, IslandDefinition>, workspaces: &mut [Workspace]) {
+    for workspace in workspaces {
+        workspace.island = islands.iter()
+            .find(|(_, island)| is_island_workspace(island, workspace))
+            .map(|(island_id, _)| island_id.clone());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Workspace {
     pub name: Ident,
     pub path: Path,
     pub rel_path: Path,
-    pub manifest: Manifest,
+    pub manifest: WorkspaceManifest,
+
+    /// What the dependencies of the workspace are about: the `ecosystem`
+    /// field of its package.json (npm by default), or cargo for a crate
+    pub ecosystem: EcosystemName,
+
+    /// The island whose patterns match the workspace and whose linker
+    /// installs its ecosystem, which installs it instead of the project
+    pub island: Option<String>,
     pub last_changed_at: u128,
 }
 
@@ -2635,6 +2868,13 @@ impl<'a> WorkspaceSet<'a> {
             .map(|idx| &self.workspaces[*idx])
     }
 
+    /// The workspace that the npm package of this name can be, which leaves
+    /// out the crates sharing it.
+    pub fn try_package_by_ident(&self, ident: &Ident) -> Option<&'a Workspace> {
+        self.try_by_ident(ident)
+            .filter(|workspace| workspace.package_json().is_some())
+    }
+
     fn by_ident(&self, ident: &Ident) -> Result<&'a Workspace, Error> {
         self.try_by_ident(ident)
             .ok_or_else(|| Error::WorkspaceNotFound(ident.clone()))
@@ -2648,9 +2888,10 @@ impl<'a> WorkspaceSet<'a> {
 
     /// Returns the workspace a descriptor resolves to, if any.
     ///
-    /// The manifests are the ones returned by the callback, which aren't
-    /// always the ones from the working tree; `None` means that the
-    /// workspace doesn't exist as far as the caller is concerned.
+    /// The ranges of the registry go to the workspaces whose manifest (as
+    /// returned by the callback, which isn't always the one from the working
+    /// tree) has a matching version; `None` means that they can't go to the
+    /// workspace. The ranges naming a workspace go to it whatever it is.
     ///
     /// `transparent_workspaces` tells whether registry ranges can resolve
     /// to workspaces whose version match. It's a parameter rather than
@@ -2676,11 +2917,11 @@ impl<'a> WorkspaceSet<'a> {
             },
 
             Range::RegistryTag(_) if transparent_workspaces => {
-                self.try_by_ident(&descriptor.ident)
+                self.try_package_by_ident(&descriptor.ident)
             },
 
             Range::RegistrySemver(params) if transparent_workspaces => {
-                let Some(workspace) = self.try_by_ident(params.ident.as_ref().unwrap_or(&descriptor.ident)) else {
+                let Some(workspace) = self.try_package_by_ident(params.ident.as_ref().unwrap_or(&descriptor.ident)) else {
                     return Ok(None);
                 };
 
@@ -2696,7 +2937,7 @@ impl<'a> WorkspaceSet<'a> {
             },
         };
 
-        Ok(workspace.filter(|workspace| manifest_of(workspace).is_some()))
+        Ok(workspace)
     }
 }
 
@@ -2788,13 +3029,66 @@ impl Workspace {
             })
         });
 
+        // The crates are described by their Cargo.toml
+        let ecosystem = match info.manifest.ecosystem {
+            Some(EcosystemName::Cargo) => return Err(Error::UnsupportedManifestEcosystem(path.with_join_str(MANIFEST_NAME), EcosystemName::Cargo, CARGO_MANIFEST_NAME)),
+            Some(name) => name,
+            None => EcosystemName::DEFAULT,
+        };
+
         Ok(Workspace {
             name,
             path,
             rel_path: info.rel_path,
-            manifest: info.manifest,
+            manifest: WorkspaceManifest::PackageJson(info.manifest),
+            ecosystem,
+            island: None,
             last_changed_at: info.last_changed_at,
         })
+    }
+
+    pub fn from_crate(root: &Path, rel_path: &Path, crate_name: String, last_changed_at: u128) -> Workspace {
+        Workspace {
+            name: Ident::new(&crate_name),
+            path: root.with_join(rel_path),
+            rel_path: rel_path.clone(),
+            manifest: WorkspaceManifest::CargoToml(CrateManifest {name: crate_name, dependencies: BTreeSet::new()}),
+            ecosystem: EcosystemName::Cargo,
+            island: None,
+            last_changed_at,
+        }
+    }
+
+    /// The package.json of the workspace, unless it's a crate.
+    pub fn package_json(&self) -> Option<&Manifest> {
+        match &self.manifest {
+            WorkspaceManifest::PackageJson(manifest) => Some(manifest),
+            WorkspaceManifest::CargoToml(_) => None,
+        }
+    }
+
+    /// Same as `package_json`, for the commands that only work on packages.
+    pub fn required_package_json(&self) -> Result<&Manifest, Error> {
+        self.package_json()
+            .ok_or_else(|| Error::UnsupportedCrateWorkspace(self.name.clone()))
+    }
+
+    /// The crate of the workspace, unless it's a package.
+    pub fn crate_manifest(&self) -> Option<&CrateManifest> {
+        match &self.manifest {
+            WorkspaceManifest::PackageJson(_) => None,
+            WorkspaceManifest::CargoToml(crate_manifest) => Some(crate_manifest),
+        }
+    }
+
+    pub fn manifest_kind(&self) -> ManifestKind {
+        self.manifest.kind()
+    }
+
+    /// The version of the package, as its package.json tells. The versions
+    /// of the crates are left to Cargo.
+    pub fn version(&self) -> Option<&zpm_semver::Version> {
+        self.package_json()?.remote.version.as_ref()
     }
 
     pub fn descriptor(&self) -> Descriptor {
@@ -2808,7 +3102,7 @@ impl Workspace {
     pub fn pretty_name(&self) -> String {
         use sha2::{Digest, Sha512};
 
-        if self.manifest.name.is_some() {
+        if self.package_json().is_none_or(|manifest| manifest.name.is_some()) {
             return self.name.to_print_string();
         }
 
@@ -2845,10 +3139,22 @@ impl Workspace {
     }
 
     pub async fn workspaces(&self) -> Result<Vec<Workspace>, Error> {
-        let mut workspaces = vec![];
+        Ok(self.workspaces_and_crates().await?.0)
+    }
 
-        if !self.manifest.workspaces.is_empty() {
-            let patterns = &self.manifest.workspaces.packages;
+    /// The workspaces below this one, along with the folders that its
+    /// patterns (or those of these workspaces) match and that have a
+    /// Cargo.toml, with the time of its last change.
+    pub async fn workspaces_and_crates(&self) -> Result<(Vec<Workspace>, BTreeMap<Path, u128>), Error> {
+        let mut workspaces = vec![];
+        let mut crate_folders = BTreeMap::new();
+
+        let Some(manifest) = self.package_json() else {
+            return Ok((workspaces, crate_folders));
+        };
+
+        if !manifest.workspaces.is_empty() {
+            let patterns = &manifest.workspaces.packages;
             let roots
                 = patterns.iter().filter_map(|pattern| {
                     if pattern.starts_with('!') {
@@ -2902,7 +3208,11 @@ impl Workspace {
 
                 for (manifest_rel_path, cache_entry) in workspace_paths {
                     match cache_entry {
-                        CacheEntry::File(last_changed_at, manifest) => {
+                        CacheEntry::File(last_changed_at, FoundManifest::CargoToml) => {
+                            crate_folders.insert(manifest_rel_path.dirname().unwrap(), *last_changed_at);
+                        },
+
+                        CacheEntry::File(last_changed_at, FoundManifest::PackageJson(manifest)) => {
                             let workspace_rel_path
                                 = manifest_rel_path.dirname().unwrap();
 
@@ -2937,7 +3247,7 @@ impl Workspace {
             });
         }
 
-        Ok(workspaces)
+        Ok((workspaces, crate_folders))
     }
 }
 

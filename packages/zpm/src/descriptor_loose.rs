@@ -4,15 +4,20 @@ use futures::{future::BoxFuture, FutureExt};
 use wax::{Glob, Program};
 use zpm_formats::{iter_ext::IterExt, tar, tar_iter};
 use zpm_macro_enum::zpm_enum;
-use zpm_primitives::{AnonymousSemverRange, AnonymousTagRange, BuiltinRange, Descriptor, FolderRange, Ident, JsrSemverRange, JsrTagRange, Locator, Range, RegistrySemverRange, RegistryTagRange, TarballRange, WorkspaceMagicRange, WorkspaceSemverRange};
+use zpm_primitives::{AnonymousSemverRange, AnonymousTagRange, BuiltinRange, CargoRange, CargoRangeParameters, CargoRequirement, Descriptor, EcosystemName, FolderRange, Ident, JsrSemverRange, JsrTagRange, Locator, PypiRangeParameters, PypiSpecifierRange, PypiTagRange, Range, RegistrySemverRange, RegistryTagRange, TarballRange, WorkspaceMagicRange, WorkspaceSemverRange};
 use zpm_semver::RangeKind;
-use zpm_utils::{DataType, FromFileString, Path, ToFileString};
+use zpm_utils::{DataType, FromFileString, Path, ToFileString, ToHumanString};
 
-use crate::{error::Error, install::{InstallContext, ResolutionResult}, manifest::helpers::{parse_manifest_from_bytes, read_manifest}, project::Project, report::{with_report_result, StreamReport, StreamReportConfig}, resolvers};
+use crate::{ecosystems::{BareRange, DependencyScope, EcosystemExt}, error::Error, install::{InstallContext, ResolutionResult}, manifest::helpers::{parse_manifest_from_bytes, read_manifest}, project::Project, report::{with_report_result, StreamReport, StreamReportConfig}, resolvers};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ResolveOptions {
     pub active_workspace_ident: Ident,
+
+    /// What the dependencies are for; it tells which packages the names and
+    /// the ranges without a protocol are about
+    pub scope: DependencyScope,
+
     pub range_kind: RangeKind,
     pub resolve_tags: bool,
     pub allow_reuse: bool,
@@ -32,8 +37,26 @@ pub enum UpgradeRequest {
     /// Only the name of the package was given: go to its latest release
     Latest,
 
+    /// Same for a crate, with other features than the ones it's declared with
+    LatestCrate(CargoRangeParameters),
+
     /// A range was given along with the name
     Range(Range),
+}
+
+fn format_loose_crate(ident: &Ident, selector: &Option<String>, parameters: &Option<String>) -> String {
+    let mut formatted
+        = format!("cargo:{}", ident.to_file_string());
+
+    if let Some(selector) = selector {
+        formatted.push_str(&format!("@{selector}"));
+    }
+
+    if let Some(parameters) = parameters {
+        formatted.push_str(&format!("#{parameters}"));
+    }
+
+    formatted
 }
 
 #[zpm_enum(or_else = |s| Err(Error::InvalidRange(s.to_string())))]
@@ -52,6 +75,15 @@ pub enum LooseDescriptor {
     Jsr {
         ident: Ident,
         selector: Option<String>,
+    },
+
+    #[pattern(r"cargo:(?<ident>[^@#]+)(?:@(?<selector>[^#]*))?(?:#(?<parameters>.*))?")]
+    #[to_file_string(|params| format_loose_crate(&params.ident, &params.selector, &params.parameters))]
+    #[to_print_string(|params| DataType::Ident.colorize(&format_loose_crate(&params.ident, &params.selector, &params.parameters)))]
+    Cargo {
+        ident: Ident,
+        selector: Option<String>,
+        parameters: Option<String>,
     },
 
     #[pattern(r"(?<descriptor>.*)")]
@@ -77,6 +109,44 @@ pub enum LooseDescriptor {
 }
 
 impl LooseDescriptor {
+    /// Whether the descriptor explicitly asks for a crate.
+    pub fn is_crate(&self) -> bool {
+        match self {
+            LooseDescriptor::Cargo(_) => true,
+            LooseDescriptor::Descriptor(params) => matches!(params.descriptor.range, Range::Cargo(_)) || self.renamed_crate().is_some(),
+            LooseDescriptor::Range(params) => matches!(params.range, Range::Cargo(_)),
+            _ => false,
+        }
+    }
+
+    /// The names of the packages a descriptor of the command line is about,
+    /// as a pattern, along with the ecosystem it restricts them to (as for
+    /// `cargo:serde`) and how the messages name it. None for those that only
+    /// tell which package they're about once resolved.
+    pub fn name_pattern(&self) -> Option<(&Ident, Option<EcosystemName>, String)> {
+        match self {
+            LooseDescriptor::Ident(params) => Some((&params.ident, None, params.ident.to_file_string())),
+            LooseDescriptor::Descriptor(params) => Some((&params.descriptor.ident, None, params.descriptor.ident.to_file_string())),
+            LooseDescriptor::Cargo(params) => Some((&params.ident, Some(EcosystemName::Cargo), format_loose_crate(&params.ident, &None, &None))),
+            LooseDescriptor::Jsr(_) | LooseDescriptor::Range(_) => None,
+        }
+    }
+
+    /// The crate a dependency renames without giving it a requirement
+    /// (`json@cargo:serde_json`), which isn't enough to make a range.
+    pub fn renamed_crate(&self) -> Option<Ident> {
+        let LooseDescriptor::Descriptor(params) = self else {
+            return None;
+        };
+
+        let Range::AnonymousTag(params) = &params.descriptor.range else {
+            return None;
+        };
+
+        params.tag.strip_prefix("cargo:")
+            .and_then(|name| Ident::from_file_string(name).ok())
+    }
+
     // Glob expansion doesn't work amazingly well with scoped packages since
     // they stop at slashes. To avoid that we just replace all slashes with
     // an arbitrary symbol that doesn't appear in valid identifiers.
@@ -117,10 +187,15 @@ impl LooseDescriptor {
         LooseDescriptor::join_all(futures).await
     }
 
-    pub async fn resolve_all_upgrades<'a>(context: &'a InstallContext<'a>, options: &'a ResolveOptions, upgrades: &[(Descriptor, UpgradeRequest)]) -> Result<Vec<LooseResolution>, Error> {
+    pub async fn resolve_all_upgrades<'a>(context: &'a InstallContext<'a>, options: &'a ResolveOptions, upgrades: &[(DependencyScope, Descriptor, UpgradeRequest)]) -> Result<Vec<LooseResolution>, Error> {
         let mut futures: Vec<BoxFuture<'a, Result<LooseResolution, Error>>> = vec![];
 
-        for (declared, request) in upgrades {
+        for (scope, declared, request) in upgrades {
+            let options = ResolveOptions {
+                scope: scope.clone(),
+                ..options.clone()
+            };
+
             let declared
                 = declared.clone();
             let request
@@ -218,6 +293,12 @@ impl LooseDescriptor {
                 Err(Error::UnsufficientLooseDescriptor(range.clone()))
             },
 
+            // What a crate is added with depends on the manifest it's added
+            // to; it isn't a package otherwise
+            LooseDescriptor::Cargo(_) => {
+                Err(Error::UnsupportedCrateDescriptor(self.clone()))
+            },
+
             LooseDescriptor::Jsr(JsrLooseDescriptor {ident, selector}) => {
                 match selector {
                     Some(selector) => {
@@ -247,17 +328,23 @@ impl LooseDescriptor {
                 LooseDescriptor::resolve_builtin_latest(context, options, ident).await
             },
 
-            LooseDescriptor::Descriptor(DescriptorLooseDescriptor {descriptor: Descriptor {ident, range: Range::AnonymousSemver(AnonymousSemverRange {range}), ..}}) => {
-                LooseDescriptor::resolve_registry_semver(context, ident, None, range).await
+            // From there on, a range always names the registry it's about
+            LooseDescriptor::Descriptor(DescriptorLooseDescriptor {descriptor: Descriptor {ident, range, ..}}) if BareRange::of(range).is_some() => {
+                let ident
+                    = options.scope.ecosystem.canonicalize_ident(ident);
+                let range
+                    = options.scope.ecosystem.qualify_range(&ident, range)?;
+
+                let qualified_descriptor = LooseDescriptor::Descriptor(DescriptorLooseDescriptor {
+                    descriptor: Descriptor::new(ident, range),
+                });
+
+                Box::pin(qualified_descriptor.resolve(context, options)).await
             },
 
             LooseDescriptor::Descriptor(DescriptorLooseDescriptor {descriptor: Descriptor {ident, range: Range::RegistrySemver(RegistrySemverRange {ident: ident_range, range}), ..}}) => {
                 LooseDescriptor::resolve_registry_semver(context, ident, ident_range.as_ref(), range).await
             }
-
-            LooseDescriptor::Descriptor(DescriptorLooseDescriptor {descriptor: Descriptor {ident, range: Range::AnonymousTag(AnonymousTagRange {tag}), ..}}) => {
-                LooseDescriptor::resolve_registry_tag(context, options, ident, None, tag.as_str()).await
-            },
 
             LooseDescriptor::Descriptor(DescriptorLooseDescriptor {descriptor: Descriptor {ident, range: Range::RegistryTag(RegistryTagRange {ident: ident_range, tag}), ..}}) => {
                 LooseDescriptor::resolve_registry_tag(context, options, ident, ident_range.as_ref(), tag.as_str()).await
@@ -271,6 +358,10 @@ impl LooseDescriptor {
                 LooseDescriptor::resolve_jsr_tag(context, options, ident, ident_range.as_ref(), tag.as_str()).await
             },
 
+            LooseDescriptor::Descriptor(DescriptorLooseDescriptor {descriptor: Descriptor {ident, range: Range::PypiTag(PypiTagRange {ident: range_ident, tag, parameters}), ..}}) => {
+                LooseDescriptor::resolve_pypi_tag(context, options, ident, range_ident.as_ref(), tag.as_str(), parameters.as_ref()).await
+            },
+
             LooseDescriptor::Descriptor(DescriptorLooseDescriptor {descriptor}) => {
                 Ok(LooseResolution {
                     descriptor: descriptor.clone(),
@@ -282,7 +373,7 @@ impl LooseDescriptor {
                 let project = context.project.as_ref()
                     .expect("Project is required for resolving loose identifiers");
 
-                if ident != &options.active_workspace_ident && project.workspace_by_ident(&ident).is_ok() {
+                if ident != &options.active_workspace_ident && project.try_package_workspace_by_ident(ident).is_some() {
                     let descriptor
                         = Descriptor::new(ident.clone(), WorkspaceMagicRange {magic: options.range_kind}.into());
 
@@ -293,7 +384,7 @@ impl LooseDescriptor {
                 }
 
                 if options.allow_reuse && project.config.settings.prefer_reuse.value {
-                    if let Some(descriptor) = find_project_descriptor(project, ident.clone())? {
+                    if let Some(descriptor) = find_project_descriptor(project, options.scope.ecosystem, ident.clone())? {
                         return Ok(LooseResolution {
                             descriptor: descriptor.clone(),
                             locator: None,
@@ -305,7 +396,11 @@ impl LooseDescriptor {
                     return LooseDescriptor::resolve_builtin_latest(context, options, ident).await;
                 }
 
-                LooseDescriptor::resolve_registry_tag(context, options, ident, None, "latest").await
+                let latest_descriptor = LooseDescriptor::Descriptor(DescriptorLooseDescriptor {
+                    descriptor: Descriptor::new(ident.clone(), AnonymousTagRange {tag: "latest".into()}.into()),
+                });
+
+                Box::pin(latest_descriptor.resolve(context, options)).await
             },
         }
     }
@@ -332,26 +427,39 @@ impl LooseDescriptor {
      *   when no range is requested, and take the requested versions of that
      *   same package when the request is a bare semver range or tag.
      *
+     * - `pypi:` ranges do the same as well, going by the syntax of the Python
+     *   packages (`>=1.2`, not `^1.2`), and keep their extras and markers.
+     *
+     * - `cargo:` ranges do the same with the crate they're about, going by
+     *   the meaning Cargo gives to the requested range. The features aren't
+     *   part of the result: the manifest keeps those it has.
+     *
      * - Everything else (`workspace:`, git repositories, urls, files,
-     *   folders, `link:`, `portal:`, `exec:`, `pypi:`) has no latest release
-     *   to go to and keeps its range when none is requested; the install
+     *   folders, `link:`, `portal:`, `exec:`) has no latest release to go to
+     *   and keeps its range when none is requested; the install
      *   will resolve it again. A bare semver range still selects versions
      *   of the workspace for the `workspace:` ranges that accept one.
      *
      * - In every other case the requested range replaces the declared one:
      *   either it names its own protocol, which says where the package must
      *   come from, or the declared range has no versions to select from.
+     *
+     * A dependency declared without a protocol is one of the ecosystem of
+     * the manifest declaring it, as set by the scope of the options.
      */
     pub async fn resolve_upgrade(context: &InstallContext<'_>, options: &ResolveOptions, declared: &Descriptor, request: &UpgradeRequest) -> Result<LooseResolution, Error> {
         let ident
             = &declared.ident;
+
+        let qualified_range
+            = options.scope.ecosystem.qualify_range(ident, &declared.range)?;
 
         let keep = || Ok(LooseResolution {
             descriptor: declared.clone(),
             locator: None,
         });
 
-        match (&declared.range, request) {
+        match (&qualified_range, request) {
             (Range::Catalog(_), UpgradeRequest::Latest) => {
                 keep()
             },
@@ -361,12 +469,10 @@ impl LooseDescriptor {
             },
 
             (
-                Range::AnonymousSemver(_) |
-                Range::AnonymousTag(_) |
                 Range::RegistrySemver(RegistrySemverRange {ident: None, ..}) |
                 Range::RegistryTag(RegistryTagRange {ident: None, ..}),
                 UpgradeRequest::Latest,
-            ) => {
+            ) if options.scope.ecosystem == EcosystemName::Npm => {
                 LooseDescriptor::Ident(IdentLooseDescriptor {ident: ident.clone()}).resolve(context, options).await
             },
 
@@ -418,6 +524,104 @@ impl LooseDescriptor {
                 LooseDescriptor::resolve_jsr_tag(context, options, ident, target.as_ref(), tag.as_str()).await
             },
 
+            // A package of npm stays one in the manifests of other ecosystems
+            (
+                Range::RegistrySemver(RegistrySemverRange {ident: None, ..}) |
+                Range::RegistryTag(RegistryTagRange {ident: None, ..}),
+                UpgradeRequest::Range(range),
+            ) if BareRange::of(range).is_some() && options.scope.ecosystem != EcosystemName::Npm => {
+                let options = ResolveOptions {
+                    scope: DependencyScope::default(),
+                    ..options.clone()
+                };
+
+                LooseDescriptor::Descriptor(DescriptorLooseDescriptor {
+                    descriptor: Descriptor::new(ident.clone(), range.clone()),
+                }).resolve(context, &options).await
+            },
+
+            // The variants of a release are pinned to it
+            (
+                Range::PypiSpecifier(PypiSpecifierRange {parameters: Some(parameters), ..}),
+                UpgradeRequest::Latest,
+            ) if parameters.platform.is_some() => {
+                keep()
+            },
+
+            (
+                Range::PypiSpecifier(PypiSpecifierRange {ident: target, parameters, ..}) |
+                Range::PypiTag(PypiTagRange {ident: target, parameters, ..}),
+                UpgradeRequest::Latest,
+            ) => {
+                LooseDescriptor::resolve_pypi_tag(context, options, ident, target.as_ref(), "latest", parameters.as_ref()).await
+            },
+
+            // Read again from what was typed: the versions and the operators
+            // aren't those of npm
+            (
+                Range::PypiSpecifier(PypiSpecifierRange {ident: target, parameters, ..}) |
+                Range::PypiTag(PypiTagRange {ident: target, parameters, ..}),
+                UpgradeRequest::Range(range),
+            ) if BareRange::of(range).is_some() => {
+                match EcosystemName::Pypi.qualify_range(ident, range)? {
+                    Range::PypiSpecifier(params) => Ok(LooseResolution {
+                        descriptor: Descriptor::new(ident.clone(), PypiSpecifierRange {ident: target.clone(), specifier: params.specifier, parameters: parameters.clone()}.into()),
+                        locator: None,
+                    }),
+
+                    _ => LooseDescriptor::resolve_pypi_tag(context, options, ident, target.as_ref(), "latest", parameters.as_ref()).await,
+                }
+            },
+
+            (Range::Cargo(CargoRange {ident: target, ..}), request) => {
+                let unsupported = |reason: String| Error::UnsupportedCrateUpgrade(ident.clone(), reason);
+
+                let range = match request {
+                    // Asked for with its protocol, which replaces everything
+                    UpgradeRequest::Range(range @ Range::Cargo(_)) => {
+                        range.clone()
+                    },
+
+                    // Read again from what was typed: `1.2` doesn't have the
+                    // same meaning for Cargo as it has for npm
+                    UpgradeRequest::Range(Range::AnonymousSemver(params)) => {
+                        let requirement = CargoRequirement::from_file_string(params.range.source.as_str())
+                            .map_err(|err| unsupported(err.to_string()))?;
+
+                        CargoRange {ident: target.clone(), requirement, parameters: None}.into()
+                    },
+
+                    UpgradeRequest::Range(Range::AnonymousTag(params)) if params.tag.as_str() != "latest" => {
+                        return Err(unsupported("the crates don't have tags".to_string()));
+                    },
+
+                    UpgradeRequest::Latest | UpgradeRequest::LatestCrate(_) | UpgradeRequest::Range(Range::AnonymousTag(_)) => {
+                        if !options.resolve_tags {
+                            return Err(unsupported("the crates don't have tags to keep".to_string()));
+                        }
+
+                        let requirement
+                            = resolvers::cargo::resolve_latest(context, &options.scope, target.as_ref().unwrap_or(ident), options.range_kind).await?;
+
+                        let parameters = match request {
+                            UpgradeRequest::LatestCrate(parameters) => Some(parameters.clone()),
+                            _ => None,
+                        };
+
+                        CargoRange {ident: target.clone(), requirement, parameters}.into()
+                    },
+
+                    UpgradeRequest::Range(range) => {
+                        return Err(unsupported(format!("{} isn't the range of a crate", range.to_print_string())));
+                    },
+                };
+
+                Ok(LooseResolution {
+                    descriptor: Descriptor::new(ident.clone(), range),
+                    locator: None,
+                })
+            },
+
             (Range::Builtin(_), UpgradeRequest::Latest) => {
                 LooseDescriptor::resolve_builtin_latest(context, options, ident).await
             },
@@ -440,7 +644,7 @@ impl LooseDescriptor {
                 })
             },
 
-            (_, UpgradeRequest::Latest) => {
+            (_, UpgradeRequest::Latest | UpgradeRequest::LatestCrate(_)) => {
                 keep()
             },
 
@@ -676,6 +880,30 @@ impl LooseDescriptor {
         }
     }
 
+    async fn resolve_pypi_tag(context: &InstallContext<'_>, options: &ResolveOptions, ident: &Ident, range_ident: Option<&Ident>, tag: &str, parameters: Option<&PypiRangeParameters>) -> Result<LooseResolution, Error> {
+        // PyPI doesn't have any other tag; the install refuses them
+        let range = match options.resolve_tags && tag == "latest" {
+            true => PypiSpecifierRange {
+                ident: range_ident.cloned(),
+                specifier: resolvers::pypi::resolve_latest(context, &options.scope, range_ident.unwrap_or(ident), options.range_kind).await?,
+                parameters: parameters.cloned(),
+            }.into(),
+
+            false => PypiTagRange {
+                ident: range_ident.cloned(),
+                tag: tag.into(),
+                parameters: parameters.cloned(),
+            }.into(),
+        };
+
+        // The version is left to the solver, which has to agree on it with
+        // everything else the environment contains
+        Ok(LooseResolution {
+            descriptor: Descriptor::new(ident.clone(), range),
+            locator: None,
+        })
+    }
+
     async fn resolve_jsr_semver(context: &InstallContext<'_>, ident: &Ident, range_ident: Option<&Ident>, range: &zpm_semver::Range) -> Result<LooseResolution, Error> {
         let descriptor
             = Descriptor::new(ident.clone(), JsrSemverRange {ident: range_ident.cloned(), range: range.clone()}.into());
@@ -771,7 +999,8 @@ impl Default for LooseDescriptor {
 }
 
 
-fn find_project_descriptor(project: &Project, ident: Ident) -> Result<Option<Descriptor>, Error> {
+/// The range the workspaces of an ecosystem use the most for a package.
+fn find_project_descriptor(project: &Project, ecosystem: EcosystemName, ident: Ident) -> Result<Option<Descriptor>, Error> {
     let mut occurrences
         = BTreeMap::new();
 
@@ -782,11 +1011,15 @@ fn find_project_descriptor(project: &Project, ident: Ident) -> Result<Option<Des
     }
 
     for workspace in project.workspaces.iter() {
-        if let Some(regular_descriptor) = workspace.manifest.remote.dependencies.get(&ident) {
+        if workspace.ecosystem != ecosystem {
+            continue;
+        }
+
+        if let Some(regular_descriptor) = workspace.package_json().and_then(|manifest| manifest.remote.dependencies.get(&ident)) {
             try_match(regular_descriptor, &mut occurrences);
         }
 
-        if let Some(dev_descriptor) = workspace.manifest.dev_dependencies.get(&ident) {
+        if let Some(dev_descriptor) = workspace.package_json().and_then(|manifest| manifest.dev_dependencies.get(&ident)) {
             try_match(dev_descriptor, &mut occurrences);
         }
     }

@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use clipanion::cli;
 use serde_json::{Map, Value, json};
-use zpm_primitives::canonicalize_pypi_name;
+use zpm_primitives::{Ident, Locator, PypiShorthandReference, PypiVersion, canonicalize_pypi_name};
 use zpm_utils::{CrossVolumeError, FromFileString, Path, ToFileString};
 
 use crate::{
     error::Error,
-    project::Project,
+    project::{InstallMode, Project, RunInstallOptions},
 };
 
 /// Import uv projects as Yarn workspaces
@@ -27,11 +27,15 @@ use crate::{
 /// - `tool.uv.sources` path / workspace entries → `workspace:^` (the target
 ///   must be imported too, which happens automatically with `--recursive`);
 ///   index entries → a `packageRules` entry routing the package to the index;
+/// - the default index (`[[tool.uv.index]]` with `default = true`, or the
+///   legacy `index-url`) → `pypiRegistryServer`;
+/// - `exclude-newer` given as a duration (`"2 days"`, `"P1W"`) →
+///   `pypiMinimalAgeGate`; absolute dates are reported and skipped;
 /// - `tool.uv.override-dependencies` → the workspace's `resolutions`;
 /// - `tool.uv.constraint-dependencies` → the island's `pypiConstraints`;
 /// - `requires-python` → the island's `pythonVersion` (lowest allowed minor);
-/// - `uv.lock` → the island's `pypiSeedLockfile`, so the first install keeps
-///   the versions uv had locked;
+/// - `uv.lock` → the island's entry in `yarn.lock`, which gets the versions
+///   uv had locked;
 /// - uv workspace members → workspaces sharing their root's island (uv
 ///   resolves a workspace as a whole).
 ///
@@ -92,11 +96,62 @@ struct ImportedProject {
     manifest: Map<String, Value>,
     island: Map<String, Value>,
     package_rules: Vec<Value>,
+    /// The default index (`pypiRegistryServer`)
+    registry_server: Option<String>,
+    /// `exclude-newer` translated to a `pypiMinimalAgeGate` duration
+    minimal_age_gate: Option<String>,
     warnings: Vec<String>,
     linked_folders: Vec<Path>,
     /// Members of the uv workspace this project is the root of; they share
     /// its island, as uv resolves them together (single uv.lock)
     workspace_members: Vec<Path>,
+    /// The registry packages its uv.lock has
+    locked_versions: Vec<Locator>,
+}
+
+/// The packages of the registry that a uv.lock has.
+fn read_uv_lock(folder: &Path) -> Vec<Locator> {
+    let Ok(text) = folder.with_join_str("uv.lock").fs_read_text() else {
+        return vec![];
+    };
+
+    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
+        return vec![];
+    };
+
+    let Some(packages) = document.get("package").and_then(|packages| packages.as_array_of_tables()) else {
+        return vec![];
+    };
+
+    let mut locked
+        = BTreeMap::new();
+
+    for package in packages.iter() {
+        let is_registry
+            = package.get("source").and_then(|source| source.as_inline_table()).map_or(false, |source| source.contains_key("registry"));
+
+        if !is_registry {
+            continue;
+        }
+
+        let (Some(name), Some(version)) = (package.get("name").and_then(|v| v.as_str()), package.get("version").and_then(|v| v.as_str())) else {
+            continue;
+        };
+
+        let Ok(ident) = Ident::from_file_string(&canonicalize_pypi_name(name)) else {
+            continue;
+        };
+
+        let Ok(version) = PypiVersion::from_file_string(version) else {
+            continue;
+        };
+
+        // A package can appear multiple times in forked uv locks; the first
+        // (highest Python) entry wins
+        locked.entry(ident.clone()).or_insert_with(|| Locator::new(ident, PypiShorthandReference {version, url: None}.into()));
+    }
+
+    locked.into_values().collect()
 }
 
 fn pyproject_name(folder: &Path) -> Option<String> {
@@ -107,6 +162,130 @@ fn pyproject_name(folder: &Path) -> Option<String> {
         = text.parse::<toml_edit::DocumentMut>().ok()?;
 
     document.get("project")?.get("name")?.as_str().map(canonicalize_pypi_name)
+}
+
+/// Converts a relative `exclude-newer` value into a duration. uv accepts
+/// friendly durations (`"2 days"`, `"1 week"`, `"24h"`, `"1 day 12 hours"`)
+/// and ISO 8601 durations (`"P7D"`, `"PT24H"`); calendar units (months,
+/// years) aren't accepted by uv for this setting, and neither are they here.
+fn parse_uv_duration(value: &str) -> Option<std::time::Duration> {
+    let value
+        = value.trim();
+
+    let seconds = match value.strip_prefix(['P', 'p']) {
+        Some(iso) => parse_iso_duration(iso)?,
+        None => parse_friendly_duration(value)?,
+    };
+
+    Some(std::time::Duration::from_secs(seconds))
+}
+
+fn parse_friendly_duration(value: &str) -> Option<u64> {
+    let mut rest
+        = value;
+
+    let mut total
+        = 0u64;
+
+    let mut components
+        = 0;
+
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+
+        if rest.is_empty() {
+            break;
+        }
+
+        let digits
+            = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+
+        if digits == 0 {
+            return None;
+        }
+
+        let amount: u64
+            = rest[..digits].parse().ok()?;
+
+        rest = rest[digits..].trim_start();
+
+        let letters
+            = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+
+        let multiplier = match rest[..letters].to_ascii_lowercase().as_str() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 60 * 60,
+            "d" | "day" | "days" => 24 * 60 * 60,
+            "w" | "wk" | "wks" | "week" | "weeks" => 7 * 24 * 60 * 60,
+            _ => return None,
+        };
+
+        rest = &rest[letters..];
+
+        total = total.checked_add(amount.checked_mul(multiplier)?)?;
+        components += 1;
+    }
+
+    (components > 0).then_some(total)
+}
+
+fn parse_iso_duration(value: &str) -> Option<u64> {
+    let (date_part, time_part) = match value.split_once(['T', 't']) {
+        Some((date_part, time_part)) => (date_part, Some(time_part)),
+        None => (value, None),
+    };
+
+    let parse_part = |part: &str, units: &[(char, u64)]| -> Option<(u64, usize)> {
+        let mut total = 0u64;
+        let mut count = 0;
+        let mut number = String::new();
+
+        for c in part.chars() {
+            if c.is_ascii_digit() {
+                number.push(c);
+                continue;
+            }
+
+            let (_, multiplier) = units.iter().find(|(unit, _)| *unit == c.to_ascii_uppercase())?;
+            let amount: u64 = number.parse().ok()?;
+
+            total = total.checked_add(amount.checked_mul(*multiplier)?)?;
+            count += 1;
+            number.clear();
+        }
+
+        number.is_empty().then_some((total, count))
+    };
+
+    // Years and months (`P1Y`, `P1M`) are calendar units, which uv rejects
+    let (date_seconds, date_count)
+        = parse_part(date_part, &[('W', 7 * 24 * 60 * 60), ('D', 24 * 60 * 60)])?;
+
+    let (time_seconds, time_count) = match time_part {
+        Some(time_part) => parse_part(time_part, &[('H', 60 * 60), ('M', 60), ('S', 1)])?,
+        None => (0, 0),
+    };
+
+    if date_count + time_count == 0 || (time_part.is_some() && time_count == 0) {
+        return None;
+    }
+
+    date_seconds.checked_add(time_seconds)
+}
+
+/// Whether an `exclude-newer` value is an absolute date or timestamp
+/// (`2024-03-25`, `2024-03-25T00:00:00Z`) rather than a duration.
+fn is_absolute_date(value: &str) -> bool {
+    let bytes
+        = value.trim().as_bytes();
+
+    bytes.len() >= 10
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
 }
 
 fn str_array(item: Option<&toml_edit::Item>) -> Vec<String> {
@@ -441,8 +620,13 @@ fn import_project(project: &Project, folder: &Path, groups: &[String], own_extra
 
     inherit_workspace_sources(&mut document, folder);
 
+    // The folders we import are canonical, so the project root must be too
+    // (on Windows, the paths it comes from may use 8.3 short names)
+    let project_root
+        = project.project_cwd.fs_canonicalize().unwrap_or_else(|_| project.project_cwd.clone());
+
     let rel_folder
-        = folder.relative_to(&project.project_cwd)
+        = folder.relative_to(&project_root)
             .unwrap_or_else(CrossVolumeError::into_absolute)
             .to_file_string();
 
@@ -478,6 +662,65 @@ fn import_project(project: &Project, folder: &Path, groups: &[String], own_extra
         = uv.and_then(|uv| uv.get("index")).and_then(|index| index.as_array_of_tables())
             .map(|tables| tables.iter().filter_map(|table| Some((table.get("name")?.as_str()?.to_string(), table.get("url")?.as_str()?.to_string()))).collect::<BTreeMap<_, _>>())
             .unwrap_or_default();
+
+    // The default index: a `[[tool.uv.index]]` entry with `default = true`,
+    // or the legacy `index-url` setting
+    let index_tables
+        = uv.and_then(|uv| uv.get("index")).and_then(|index| index.as_array_of_tables());
+
+    let is_flag_set = |table: &toml_edit::Table, flag: &str| {
+        table.get(flag).and_then(|value| value.as_bool()) == Some(true)
+    };
+
+    let default_index
+        = index_tables.and_then(|tables| tables.iter().find(|table| is_flag_set(table, "default")))
+            .and_then(|table| table.get("url")?.as_str().map(|url| url.to_string()));
+
+    let registry_server
+        = default_index.or_else(|| uv.and_then(|uv| uv.get("index-url")).and_then(|value| value.as_str()).map(|url| url.to_string()));
+
+    if let Some(registry_server) = &registry_server {
+        warnings.push(format!("default index set to {}; add pypiAuthToken / pypiAuthIdent to .yarnrc.yml (or a sourceRules entry for the index) if it requires credentials", registry_server));
+    }
+
+    // uv queries the other indexes for every package; Yarn only queries a
+    // single index per package
+    for table in index_tables.into_iter().flat_map(|tables| tables.iter()) {
+        if is_flag_set(table, "default") || is_flag_set(table, "explicit") {
+            continue;
+        }
+
+        let label = table.get("name").and_then(|name| name.as_str())
+            .or_else(|| table.get("url").and_then(|url| url.as_str()))
+            .unwrap_or("(unnamed)");
+
+        warnings.push(format!("index {} is only used for the packages whose source points to it; Yarn doesn't fall back to additional indexes", label));
+    }
+
+    if uv.and_then(|uv| uv.get("extra-index-url")).is_some() {
+        warnings.push("extra-index-url isn't supported; Yarn doesn't fall back to additional indexes (route packages to them with packageRules)".to_string());
+    }
+
+    // A relative `exclude-newer` maps to the age gate; Yarn has no equivalent
+    // for absolute cutoff dates
+    let mut minimal_age_gate
+        = None;
+
+    if let Some(exclude_newer) = uv.and_then(|uv| uv.get("exclude-newer")).and_then(|value| value.as_str()) {
+        match parse_uv_duration(exclude_newer) {
+            Some(duration) => {
+                minimal_age_gate = Some(duration.to_file_string());
+            },
+
+            None if is_absolute_date(exclude_newer) => {
+                warnings.push(format!("exclude-newer = \"{}\" is an absolute date, which Yarn doesn't support; set pypiMinimalAgeGate to a duration by hand if you want an age gate", exclude_newer));
+            },
+
+            None => {
+                warnings.push(format!("exclude-newer = \"{}\" isn't a supported duration; set pypiMinimalAgeGate by hand", exclude_newer));
+            },
+        }
+    }
 
     // Resolves a dependency name to its source override, if any
     let source_range = |dep_name: &str, linked_folders: &mut Vec<Path>, package_rules: &mut Vec<Value>, warnings: &mut Vec<String>| -> Option<String> {
@@ -679,6 +922,7 @@ fn import_project(project: &Project, folder: &Path, groups: &[String], own_extra
 
     manifest.insert("name".to_string(), Value::String(name.clone()));
     manifest.insert("private".to_string(), Value::Bool(true));
+    manifest.insert("ecosystem".to_string(), Value::String("pypi".to_string()));
 
     if !dependencies.is_empty() {
         manifest.insert("dependencies".to_string(), Value::Object(dependencies));
@@ -750,10 +994,6 @@ fn import_project(project: &Project, folder: &Path, groups: &[String], own_extra
         island.insert("pypiConstraints".to_string(), json!(constraints));
     }
 
-    if folder.with_join_str("uv.lock").fs_exists() {
-        island.insert("pypiSeedLockfile".to_string(), Value::String(format!("{}/uv.lock", rel_folder)));
-    }
-
     // uv workspace members are imported alongside their root
     let members
         = str_array(uv.and_then(|uv| uv.get("workspace")).and_then(|workspace| workspace.get("members")));
@@ -780,9 +1020,12 @@ fn import_project(project: &Project, folder: &Path, groups: &[String], own_extra
         manifest,
         island,
         package_rules,
+        registry_server,
+        minimal_age_gate,
         warnings,
         linked_folders,
         workspace_members,
+        locked_versions: read_uv_lock(folder),
     })
 }
 
@@ -812,6 +1055,11 @@ impl ImportUv {
 
         let cwd
             = Path::current_dir()?;
+
+        // The folders we import are canonical, so the project root must be
+        // too when we compare them (see `import_project`)
+        let project_root
+            = project.project_cwd.fs_canonicalize().unwrap_or_else(|_| project.project_cwd.clone());
 
         let mut queue
             = self.folders.iter()
@@ -843,7 +1091,7 @@ impl ImportUv {
             } else {
                 for linked in &result.linked_folders {
                     if !self.folders.iter().any(|folder| cwd.with_join(folder).fs_canonicalize().ok().as_ref() == Some(linked)) && !linked.with_join_str("package.json").fs_exists() {
-                        println!("{}: depends on {} which isn't imported (use --recursive)", result.rel_folder, linked.relative_to(&project.project_cwd).unwrap_or_else(CrossVolumeError::into_absolute).to_file_string());
+                        println!("{}: depends on {} which isn't imported (use --recursive)", result.rel_folder, linked.relative_to(&project_root).unwrap_or_else(CrossVolumeError::into_absolute).to_file_string());
                     }
                 }
             }
@@ -875,7 +1123,7 @@ impl ImportUv {
         };
 
         for project_import in &imported {
-            if project_import.folder == project.project_cwd {
+            if project_import.folder == project_root {
                 continue;
             }
 
@@ -987,6 +1235,66 @@ impl ImportUv {
             }
         }
 
+        // Global settings: when the projects disagree, the first one (in path
+        // order) wins
+        let global_settings: [(&str, fn(&ImportedProject) -> Option<&String>); 2] = [
+            ("pypiRegistryServer", |project_import| project_import.registry_server.as_ref()),
+            ("pypiMinimalAgeGate", |project_import| project_import.minimal_age_gate.as_ref()),
+        ];
+
+        for (key, getter) in global_settings {
+            let mut chosen: Option<(&ImportedProject, &String)>
+                = None;
+
+            for project_import in &imported {
+                let Some(value) = getter(project_import) else {
+                    continue;
+                };
+
+                match chosen {
+                    None => {
+                        chosen = Some((project_import, value));
+                    },
+
+                    Some((first, first_value)) if first_value != value => {
+                        println!("{}: {} would be {}, but {} sets it to {}; keeping {}", project_import.rel_folder, key, value, first.rel_folder, first_value, first_value);
+                    },
+
+                    Some(_) => {},
+                }
+            }
+
+            let Some((source, value)) = chosen else {
+                continue;
+            };
+
+            let yaml_key
+                = serde_yaml::Value::String(key.to_string());
+
+            // We don't override what the user configured; they have to
+            // decide which value to keep
+            if let Some(existing) = rc.get(&yaml_key) {
+                let existing = match existing {
+                    serde_yaml::Value::String(existing) => existing.clone(),
+                    other => serde_yaml::to_string(other).unwrap_or_default().trim().to_string(),
+                };
+
+                if &existing != value {
+                    return Err(Error::ConflictingImportedSetting {
+                        path: rc_path.relative_to(&cwd).unwrap_or_else(CrossVolumeError::into_absolute),
+                        key: key.to_string(),
+                        existing,
+                        value: value.clone(),
+                        project: source.rel_folder.clone(),
+                    });
+                }
+
+                continue;
+            }
+
+            rc.insert(yaml_key, serde_yaml::Value::String(value.clone()));
+        }
+
         let rc_output
             = serde_yaml::to_string(&rc).map_err(|err| Error::InvalidResolution(err.to_string()))?;
 
@@ -1005,9 +1313,9 @@ impl ImportUv {
             }
 
             if self.dry_run {
-                println!("--- {}\n{}", manifest_path.relative_to(&project.project_cwd).unwrap_or_else(CrossVolumeError::into_absolute).to_file_string(), output);
+                println!("--- {}\n{}", manifest_path.relative_to(&project_root).unwrap_or_else(CrossVolumeError::into_absolute).to_file_string(), output);
             } else {
-                if manifest_path.fs_exists() && project_import.folder != project.project_cwd {
+                if manifest_path.fs_exists() && project_import.folder != project_root {
                     println!("{}: overwriting the existing package.json", project_import.rel_folder);
                 }
 
@@ -1023,6 +1331,28 @@ impl ImportUv {
 
         root_manifest_path.fs_write(root_output)?;
         rc_path.fs_write(rc_output)?;
+
+        // The versions uv locked go to our lockfile, the only one that
+        // matters from now on; each uv.lock is the one of an island
+        let mut island_enforced_versions
+            = BTreeMap::<String, Vec<Locator>>::new();
+
+        for project_import in &imported {
+            let island_name = member_of.get(&project_import.folder)
+                .unwrap_or(&project_import.name);
+
+            island_enforced_versions.entry(island_name.clone()).or_default()
+                .extend(project_import.locked_versions.iter().cloned());
+        }
+
+        let mut project
+            = Project::new(None).await?;
+
+        project.run_install(RunInstallOptions {
+            mode: Some(InstallMode::UpdateLockfile),
+            island_enforced_versions,
+            ..Default::default()
+        }).await?;
 
         println!("Imported {} project(s); run `yarn install` to create their venvs", imported.len());
 
@@ -1040,5 +1370,35 @@ mod tests {
         assert_eq!(python_version_for(Some(">=3.10")), Some("3.12".to_string()));
         assert_eq!(python_version_for(Some(">=3.13.2,<3.14")), Some("3.13".to_string()));
         assert_eq!(python_version_for(Some("<3.10")), Some("3.9".to_string()));
+    }
+
+    #[test]
+    fn exclude_newer_durations() {
+        let parse = |value: &str| parse_uv_duration(value).map(|duration| duration.to_file_string());
+
+        assert_eq!(parse("2 days"), Some("2d".to_string()));
+        assert_eq!(parse("1 week"), Some("7d".to_string()));
+        assert_eq!(parse("24 hours"), Some("1d".to_string()));
+        assert_eq!(parse("30 minutes"), Some("30m".to_string()));
+        assert_eq!(parse("1 day, 12 hours"), Some("36h".to_string()));
+        assert_eq!(parse("2d"), Some("2d".to_string()));
+        assert_eq!(parse("1h30m"), Some("90m".to_string()));
+        assert_eq!(parse("P7D"), Some("7d".to_string()));
+        assert_eq!(parse("P1W"), Some("7d".to_string()));
+        assert_eq!(parse("PT24H"), Some("1d".to_string()));
+        assert_eq!(parse("P1DT12H"), Some("36h".to_string()));
+
+        assert_eq!(parse("1 month"), None);
+        assert_eq!(parse("P1M"), None);
+        assert_eq!(parse("P1Y"), None);
+        assert_eq!(parse("PT"), None);
+        assert_eq!(parse("P"), None);
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("2024-03-25"), None);
+        assert_eq!(parse("2024-03-25T00:00:00Z"), None);
+
+        assert!(is_absolute_date("2024-03-25"));
+        assert!(is_absolute_date("2024-03-25T00:00:00Z"));
+        assert!(!is_absolute_date("2 days"));
     }
 }

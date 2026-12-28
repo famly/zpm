@@ -1980,6 +1980,209 @@ describe(`Features`, () => {
     );
 
     test(
+      `it shouldn't reinstall nor rebuild the packages of a node-modules island when the project uses the node-modules linker`,
+      makeTemporaryMonorepoEnv(
+        {
+          workspaces: [`packages/*`],
+        },
+        {
+          [`packages/island-ws`]: {
+            name: `island-ws`,
+            version: `1.0.0`,
+            dependencies: {
+              [`no-deps-scripted`]: `1.0.0`,
+            },
+          },
+          [`packages/regular-ws`]: {
+            name: `regular-ws`,
+            version: `1.0.0`,
+            dependencies: {
+              [`no-deps`]: `2.0.0`,
+            },
+          },
+        },
+        {
+          nodeLinker: `node-modules`,
+        },
+        async ({path, run, source}) => {
+          await yarn.writeConfiguration(path, {
+            unstableIslands: {
+              main: {
+                workspaces: [`island-ws`],
+                linker: `node-modules`,
+              },
+            },
+          });
+
+          await run(`install`);
+
+          const islandPath = `${path}/packages/island-ws` as PortablePath;
+          const packagePath = `${islandPath}/node_modules/no-deps-scripted` as PortablePath;
+
+          // The island installs its packages, not the project
+          expect(await xfs.existsPromise(`${path}/node_modules/no-deps-scripted` as PortablePath)).toBe(false);
+
+          // The postinstall script writes a random number in this file,
+          // so it changes if the package is built again
+          const rndPath = `${packagePath}/rnd.js` as PortablePath;
+          const rnd = await xfs.readFilePromise(rndPath, `utf8`);
+
+          // Extracting the package again would remove this file
+          const markerPath = `${packagePath}/marker` as PortablePath;
+          await xfs.writeFilePromise(markerPath, ``);
+
+          // Makes the next install go through the link step again
+          await xfs.removePromise(`${path}/.yarn/ignore/install` as PortablePath);
+
+          const {stdout} = await run(`install`);
+
+          expect(stdout).not.toMatch(/no-deps-scripted@npm:1\.0\.0 must be built/);
+
+          expect(await xfs.existsPromise(markerPath)).toBe(true);
+          await expect(xfs.readFilePromise(rndPath, `utf8`)).resolves.toEqual(rnd);
+
+          await expect(
+            source(`require('no-deps-scripted/log')`, {cwd: islandPath}),
+          ).resolves.toEqual([`preinstall`, `install`, `postinstall`]);
+
+          await expect(
+            source(`require('no-deps')`, {cwd: `${path}/packages/regular-ws` as PortablePath}),
+          ).resolves.toMatchObject({
+            name: `no-deps`,
+            version: `2.0.0`,
+          });
+        },
+      ),
+    );
+
+    test(
+      `it should install the workspaces nested in a workspace of a node-modules island when the project uses the node-modules linker`,
+      makeTemporaryMonorepoEnv(
+        {
+          workspaces: [`packages/*`, `packages/island-ws/nested-ws`],
+        },
+        {
+          [`packages/island-ws`]: {
+            name: `island-ws`,
+            version: `1.0.0`,
+            dependencies: {
+              [`no-deps`]: `1.0.0`,
+            },
+          },
+          [`packages/island-ws/nested-ws`]: {
+            name: `nested-ws`,
+            version: `1.0.0`,
+            dependencies: {
+              // one-fixed-dep@1.0.0 depends on no-deps@1.0.0
+              [`one-fixed-dep`]: `1.0.0`,
+            },
+          },
+        },
+        {
+          nodeLinker: `node-modules`,
+        },
+        async ({path, run, source}) => {
+          await yarn.writeConfiguration(path, {
+            unstableIslands: {
+              main: {
+                workspaces: [`island-ws`],
+                linker: `node-modules`,
+              },
+            },
+          });
+
+          const islandPath = `${path}/packages/island-ws` as PortablePath;
+          const nestedPath = `${islandPath}/nested-ws` as PortablePath;
+
+          const check = async () => {
+            await expect(
+              source(`require('no-deps')`, {cwd: islandPath}),
+            ).resolves.toMatchObject({
+              name: `no-deps`,
+              version: `1.0.0`,
+            });
+
+            await expect(
+              source(`require('one-fixed-dep')`, {cwd: nestedPath}),
+            ).resolves.toMatchObject({
+              name: `one-fixed-dep`,
+              version: `1.0.0`,
+              dependencies: {
+                [`no-deps`]: {
+                  name: `no-deps`,
+                  version: `1.0.0`,
+                },
+              },
+            });
+
+            // The `node_modules` folder of the island workspace belongs to
+            // its island; the nested workspace can't install anything there
+            const islandEntries = await xfs.readdirPromise(`${islandPath}/node_modules` as PortablePath);
+            expect(islandEntries.sort()).toEqual([`.package-map.json`, `no-deps`]);
+
+            expect(await xfs.existsPromise(`${nestedPath}/node_modules/one-fixed-dep` as PortablePath)).toBe(true);
+          };
+
+          await run(`install`);
+          await check();
+
+          // Makes the next install go through the link step again
+          await xfs.removePromise(`${path}/.yarn/ignore/install` as PortablePath);
+
+          await run(`install`);
+          await check();
+        },
+      ),
+    );
+
+    tests.testIf(
+      `venvLinker`,
+      `it should consider the project up-to-date when it uses the node-modules linker and has a venv island`,
+      makeTemporaryMonorepoEnv(
+        {
+          workspaces: [`packages/*`],
+        },
+        {
+          [`packages/island-ws`]: {
+            name: `island-ws`,
+            version: `1.0.0`,
+          },
+          [`packages/regular-ws`]: {
+            name: `regular-ws`,
+            version: `1.0.0`,
+            dependencies: {
+              [`no-deps`]: `1.0.0`,
+            },
+          },
+        },
+        {
+          nodeLinker: `node-modules`,
+        },
+        async ({path, run}) => {
+          await yarn.writeConfiguration(path, {
+            unstableIslands: {
+              main: {
+                workspaces: [`island-ws`],
+                linker: `venv`,
+              },
+            },
+          });
+          await yarn.setWorkspaceEcosystem(path, [`island-ws`], `pypi`);
+
+          await run(`install`);
+
+          // The project linker leaves the workspaces of the islands to
+          // them, and the venv linker doesn't create any `node_modules`
+          // folder in its workspaces
+          expect(await xfs.existsPromise(`${path}/packages/island-ws/node_modules` as PortablePath)).toBe(false);
+
+          const {stdout} = await run(`install`);
+          expect(stdout).toMatch(/All dependencies are up-to-date/);
+        },
+      ),
+    );
+
+    test(
       `it should hoist shared transitive deps from multiple direct deps in island node_modules`,
       makeTemporaryMonorepoEnv(
         {
@@ -3297,6 +3500,82 @@ describe(`Features`, () => {
 
           await run(`install`, `--immutable`);
           await expect(readLockfileSource(path)).resolves.toEqual(lockfileSource);
+        },
+      ),
+    );
+
+    test(
+      `it should build the packages of an island after their dependencies`,
+      makeTemporaryMonorepoEnv(
+        {
+          workspaces: [`packages/*`],
+        },
+        {
+          [`packages/workspace-a`]: {
+            name: `workspace-a`,
+            version: `1.0.0`,
+            dependencies: {
+              [`one-fixed-dep-checked`]: `1.0.0`,
+            },
+          },
+        },
+        async ({path, run, source}) => {
+          await yarn.writeConfiguration(path, {
+            unstableIslands: {
+              main: {
+                workspaces: [`workspace-a`],
+                linker: `node-modules`,
+              },
+            },
+          });
+
+          // The build of one-fixed-dep-checked fails unless no-deps-checked
+          // has been built by the time it runs
+          const {stdout} = await run(`install`);
+
+          const dependencyBuild = stdout.indexOf(`no-deps-checked@npm:1.0.0 must be built`);
+          const dependentBuild = stdout.indexOf(`one-fixed-dep-checked@npm:1.0.0 must be built`);
+
+          expect(dependencyBuild).not.toEqual(-1);
+          expect(dependentBuild).toBeGreaterThan(dependencyBuild);
+
+          await expect(
+            source(`require('no-deps-checked/built')`, {cwd: `${path}/packages/workspace-a` as PortablePath}),
+          ).resolves.toEqual(42);
+        },
+      ),
+    );
+
+    test(
+      `it should build the packages of an island that depend on each other`,
+      makeTemporaryMonorepoEnv(
+        {
+          workspaces: [`packages/*`],
+        },
+        {
+          [`packages/workspace-a`]: {
+            name: `workspace-a`,
+            version: `1.0.0`,
+            dependencies: {
+              [`build-loop-entry`]: `1.0.0`,
+            },
+          },
+        },
+        async ({path, run, source}) => {
+          await yarn.writeConfiguration(path, {
+            unstableIslands: {
+              main: {
+                workspaces: [`workspace-a`],
+                linker: `node-modules`,
+              },
+            },
+          });
+
+          await run(`install`);
+
+          await expect(
+            source(`require('build-loop-entry/built') + require('build-loop-exit/built')`, {cwd: `${path}/packages/workspace-a` as PortablePath}),
+          ).resolves.toEqual(84);
         },
       ),
     );

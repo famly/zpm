@@ -10,6 +10,7 @@ use crate::{
     install::{DependencyNormalizer, InstallState, normalize_resolutions_with},
     lockfile::{Lockfile, LockfileMetadata},
     manifest::Manifest,
+    manifests::ManifestKind,
     project::{Project, Workspace, WorkspacePatterns, WorkspaceSet},
     resolvers::workspace::workspace_resolution,
 };
@@ -70,7 +71,7 @@ impl WorkspaceManifests {
     pub fn get<'a>(&'a self, workspace: &'a Workspace) -> Option<&'a Manifest> {
         match self.overrides.get(&workspace.name) {
             Some(manifest) => manifest.as_ref(),
-            None => Some(&workspace.manifest),
+            None => workspace.package_json(),
         }
     }
 
@@ -85,7 +86,7 @@ impl WorkspaceManifests {
     /// manifests we have for this revision declares different patterns.
     pub fn retain_declared_workspaces(&mut self, workspaces: WorkspaceSet<'_>) -> Result<(), Error> {
         let has_different_patterns = workspaces.iter().any(|workspace| {
-            matches!(self.overrides.get(&workspace.name), Some(Some(manifest)) if manifest.workspaces.packages != workspace.manifest.workspaces.packages)
+            matches!(self.overrides.get(&workspace.name), Some(Some(manifest)) if Some(&manifest.workspaces.packages) != workspace.package_json().map(|current| &current.workspaces.packages))
         });
 
         if !has_different_patterns {
@@ -186,9 +187,14 @@ pub struct LockfileTree<'a> {
 }
 
 impl<'a> LockfileTree<'a> {
+    /// The ecosystems of the workspaces are always those of the working tree,
+    /// like the islands the workspaces are part of. The comparison between
+    /// revisions doesn't need more: the islands store what they resolved, so a
+    /// workspace whose ecosystem changed is caught by the content of its
+    /// island.
     pub fn new(workspaces: WorkspaceSet<'a>, revision: TreeRevision<'a>) -> Self {
         let normalizer
-            = DependencyNormalizer::from_lockfile(revision.lockfile, workspaces.root().locator());
+            = DependencyNormalizer::from_lockfile(revision.lockfile, workspaces);
 
         Self {
             workspaces,
@@ -214,7 +220,8 @@ impl<'a> LockfileTree<'a> {
         let workspace = self.workspaces
             .try_by_descriptor(descriptor, true, |workspace| manifests.get(workspace))
             .ok()
-            .flatten()?;
+            .flatten()
+            .filter(|workspace| manifests.get(workspace).is_some())?;
 
         Some(TreeNode::Workspace(&workspace.name))
     }
@@ -434,7 +441,10 @@ pub fn find_changed_workspaces(project: &Project, base: TreeRevision<'_>, curren
     }
 
     let islands
-        = workspace_islands(project);
+        = workspace_islands(project, ManifestKind::PackageJson);
+
+    let crate_islands
+        = workspace_islands(project, ManifestKind::CargoToml);
 
     // The lockfile from the working tree may be stale (someone changed a
     // catalog but didn't run an install yet, say), in which case the rules
@@ -474,6 +484,15 @@ pub fn find_changed_workspaces(project: &Project, base: TreeRevision<'_>, curren
             comparison.dirty.push(id);
             continue;
         };
+
+        // Changes made to the Cargo.toml itself are changes to the files of
+        // the workspace, so the crates it depends on are all there is left
+        if let Some(island_id) = crate_islands.get(ident) {
+            if base.lockfile.islands.get(island_id) != current.lockfile.islands.get(island_id) {
+                comparison.dirty.push(id);
+                continue;
+            }
+        }
 
         // Islands have their own resolution table, in which a package always
         // resolves to the same version regardless of who depends on it. We
@@ -541,7 +560,9 @@ pub fn compute_workspace_tree_hashes(project: &Project, lockfile: &Lockfile) -> 
         = LockfileTree::new(project.workspace_set(), TreeRevision {lockfile, manifests: &manifests});
 
     let islands
-        = workspace_islands(project);
+        = workspace_islands(project, ManifestKind::PackageJson);
+    let crate_islands
+        = workspace_islands(project, ManifestKind::CargoToml);
     let workspace_dependencies
         = project.workspace_dependencies();
 
@@ -588,13 +609,15 @@ pub fn compute_workspace_tree_hashes(project: &Project, lockfile: &Lockfile) -> 
                 project.try_workspace_by_descriptor(descriptor).ok().flatten().is_some()
             });
 
-            let island_segments = lockfile.islands.get(island_id).into_iter()
-                .flat_map(|island| island.resolutions.iter())
-                .map(|(descriptor, locator)| format!("{} -> {}", descriptor.to_file_string(), locator.to_file_string()));
-
             extra_hash_segments.entry(id)
                 .or_default()
-                .extend(island_segments);
+                .extend(island_segments(lockfile, island_id));
+        }
+
+        if let Some(island_id) = crate_islands.get(ident) {
+            extra_hash_segments.entry(id)
+                .or_default()
+                .extend(island_segments(lockfile, island_id));
         }
 
         queue.push((id, dependencies));
@@ -713,7 +736,7 @@ pub fn check_reconstructible(project: &Project, lockfile: &Lockfile, install_sta
 
     // Islands have their own resolution tables, which aren't walked
     let islands
-        = workspace_islands(project);
+        = workspace_islands(project, ManifestKind::PackageJson);
 
     let mut queue: Vec<Descriptor>
         = Vec::new();
@@ -809,19 +832,19 @@ fn describes_tree(lockfile: &Lockfile) -> bool {
     lockfile.metadata.version == LockfileMetadata::new().version
 }
 
-fn workspace_islands(project: &Project) -> BTreeMap<Ident, String> {
-    let mut islands
-        = BTreeMap::new();
+/// What an island resolved, for the hash of the workspaces it installs.
+fn island_segments<'a>(lockfile: &'a Lockfile, island_id: &str) -> impl Iterator<Item = String> + 'a {
+    lockfile.islands.get(island_id).into_iter()
+        .flat_map(|island| island.resolutions.iter())
+        .map(|(descriptor, locator)| format!("{} -> {}", descriptor.to_file_string(), locator.to_file_string()))
+}
 
-    for (island_id, island) in &project.config.settings.unstable_islands {
-        for workspace in &project.workspaces {
-            if island.workspaces.iter().any(|glob| glob.value.check(&workspace.name)) {
-                islands.insert(workspace.name.clone(), island_id.clone());
-            }
-        }
-    }
-
-    islands
+/// The islands installing the workspaces of this kind of manifest.
+fn workspace_islands(project: &Project, kind: ManifestKind) -> BTreeMap<Ident, String> {
+    project.workspaces.iter()
+        .filter(|workspace| workspace.manifest_kind() == kind)
+        .filter_map(|workspace| Some((workspace.name.clone(), workspace.island.clone()?)))
+        .collect()
 }
 
 /**
